@@ -23,6 +23,8 @@ ACTION_LABELS = {
     "play": "主人拿出逗猫棒，在空中晃来晃去逗你",
     "pet": "主人轻轻摸了摸你的头和下巴",
     "scold": "主人板着脸，皱着眉责骂了你",
+    "bath": "主人把你按进温水盆里，强行给你洗澡",
+    "brush": "主人拿出小梳子，顺着你毛的方向轻轻梳理",
 }
 METER_DELTA = {
     "feed": {"hunger": +0.25, "mood": +0.05},
@@ -30,6 +32,8 @@ METER_DELTA = {
     "pet": {"mood": +0.15},
     "scold": {"mood": -0.25},
     "chat": {"mood": +0.03},
+    "bath": {"mood": -0.08, "hunger": -0.03},  # 猫都恨洗澡
+    "brush": {"mood": +0.12},
 }
 
 DREAM_OPENERS = (
@@ -52,6 +56,7 @@ class PetMeta:
     last_seen: float = 0.0  # 上次互动时间；间隔超过梦阈值则先"做梦"
     dreams: int = 0
     last_snapshot: float = 0.0
+    base: str = "unknown"  # 出生底座指纹（模型目录名）；存档与底座绑定
 
 
 def backfill_meta(raw: dict) -> PetMeta:

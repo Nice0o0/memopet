@@ -74,6 +74,7 @@ class PetHome:
         self.snapshots_dir = self.pets_dir / "snapshots"
         self.snapshots_dir.mkdir(exist_ok=True)
         self.dream_gap_sec = max(0.0, dream_gap_hours) * 3600
+        self.base_tag = Path(model_dir).name  # 底座指纹：存档与底座绑定
         self.personas = discover_personas(s0_dir)
         self.pets: dict[str, MemoPet] = {}
         self._loaded: list[str] = []  # GPU 常驻 LRU（设备上的顺序）
@@ -168,10 +169,26 @@ class PetHome:
         torch.save(self._payload(pet), tmp)
         tmp.replace(self.pets_dir / f"{pet.meta.pet_id}.pt")
 
-    def _adopt(self, path: Path) -> MemoPet:
+    def _adopt(self, path: Path) -> MemoPet | None:
         payload = torch.load(path, map_location="cpu", weights_only=False)
         meta = backfill_meta(payload["meta"])
-        pet = MemoPet(meta=meta, cache=None, diary=payload["diary"], parked=payload["state"])
+        if meta.base not in ("unknown", self.base_tag):
+            # 底座指纹不匹配：这只猫的大脑是别的规格模型训的，挂不上当前底座
+            print(f"[memopet] 跳过 {path.name}: 底座不匹配"
+                  f"（存档 base={meta.base}，当前 {self.base_tag}）——"
+                  f"用对应底座启动即可接它回家")
+            return None
+        # 形状校验兜底：base=unknown 的老存档指纹缺失，靠状态形状判断
+        # （0.4B: (1,16,64,64) / 1.5B: (1,32,64,64)，层数同 24）
+        state = payload.get("state") or {}
+        exp_shape = (1, self.model.config.hidden_size // self.model.config.head_dim, 64, 64)
+        if state:
+            first = next(iter(state.values()))
+            if tuple(first[0].shape) != exp_shape or len(state) != self.model.config.num_hidden_layers:
+                print(f"[memopet] 跳过 {path.name}: 状态形状 {tuple(first[0].shape)}"
+                      f"与当前底座 {exp_shape} 不匹配")
+                return None
+        pet = MemoPet(meta=meta, cache=None, diary=payload["diary"], parked=state)
         self.pets[meta.pet_id] = pet
         return pet
 
@@ -185,7 +202,7 @@ class PetHome:
         if persona_id != "none" and s0_path is None:
             raise ValueError(f"unknown persona {persona_id}")
         meta = PetMeta(pet_id=uuid.uuid4().hex[:10], name=name, born_at=time.time(),
-                       persona_id=persona_id, last_seen=time.time())
+                       persona_id=persona_id, last_seen=time.time(), base=self.base_tag)
         pet = MemoPet(meta=meta, cache=self._blank_cache(s0_path))
         with self._lock:
             if len(self.pets) >= 30:
@@ -250,7 +267,7 @@ class PetHome:
             born_at=time.time(),
             hunger=src.meta.hunger, mood=src.meta.mood,
             persona_id=src.meta.persona_id, dreams=src.meta.dreams,
-            last_seen=time.time(),
+            last_seen=time.time(), base=src.meta.base,
         )
         pet = MemoPet(meta=meta, cache=self._blank_cache(), diary=list(src.diary))
         with src.lock:  # 快照必须拿源宠物的锁，防止拷到正在交互中的一半状态

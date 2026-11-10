@@ -160,6 +160,17 @@ function renderPet(p) {
   $("hud-day").textContent = `D${p.age_days}`;
   $("hud-persona").textContent = p.persona_id === "none" ? "BLANK" : p.persona_id.toUpperCase();
   $("hud-mem").textContent = "12.8 MB";
+  maybeNotifyHunger(p);
+}
+
+/* 饿了提醒（浏览器通知；权限在首次互动时请求一次） */
+const hungerNotified = new Set();
+function maybeNotifyHunger(p) {
+  if (!("Notification" in window) || Notification.permission !== "granted") return;
+  if (p.hunger < 0.35 && !hungerNotified.has(p.pet_id)) {
+    hungerNotified.add(p.pet_id);
+    new Notification(`MemoPet · ${p.name}`, { body: "它快饿坏了，回来喂喂它吧。" });
+  }
 }
 
 async function selectPet(id) {
@@ -254,6 +265,9 @@ async function loadDiary() {
 async function interact(action, text = "") {
   if (!activeId || busy) return;
   busy = true;
+  if ("Notification" in window && Notification.permission === "default") {
+    Notification.requestPermission(); // 首次互动时请求一次通知权限
+  }
   document.querySelectorAll("#actions button, #chat-row button").forEach((b) => (b.disabled = true));
   const myPet = activeId; // 生成期间可能切换宠物：回应只属于发起它的猫
   const bubble = $("bubble");
