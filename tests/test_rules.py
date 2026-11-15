@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from memopet.rules import (  # noqa: E402
     DIARY_MAX,
+    MAX_PETS,
     PetMeta,
     apply_stop,
     backfill_meta,
@@ -33,6 +34,17 @@ def test_apply_stop_turn_boundary():
 def test_apply_stop_hallucinated_user_turn():
     # 模型没换行就幻觉下一轮：就地截断（真实 smoke 测试里抓到的 bug）
     assert apply_stop("就是这样喵User: （主人摸摸头）") == ("就是这样喵", True)
+
+
+def test_apply_stop_ignores_inline_mention():
+    """正文里提到 "User:"（教用户写 prompt）不是回合边界——旧实现用
+    子串匹配，会把一句正常回复拦腰砍断。"""
+    text = "你可以写 User: 加内容来构造 prompt"
+    assert apply_stop(text) == (text, False)
+
+
+def test_apply_stop_newline_boundary():
+    assert apply_stop("第一行内容\nUser: 第二行") == ("第一行内容", True)
 
 
 def test_apply_stop_partial_stop_token():
@@ -109,3 +121,35 @@ def test_dream_prompt_excludes_previous_dreams_and_mentions_state():
     assert "梦到鱼干山" not in prompt  # 梦里不套梦
     assert "睡了大约 2 天" in prompt
     assert "很饿" in prompt
+
+
+# ---------- 路径安全（宠物 id 来自不可信存档）----------
+
+def test_validate_id_rejects_traversal():
+    r"""pet_id 会拼成 pets/<id>.pt：`..\..\secret` 在 Windows 上能删到目录外。"""
+    from stateswap.safety import validate_id
+
+    for bad in (r"..\victim", "../victim", "..", "a b", "", "x" * 40):
+        try:
+            validate_id(bad, kind="pet_id")
+        except ValueError:
+            continue
+        raise AssertionError(f"validate_id accepted {bad!r}")
+    assert validate_id("0e5dd9af7c") == "0e5dd9af7c"
+
+
+def test_safe_join_blocks_escape(tmp_path):
+    from stateswap.safety import safe_join
+
+    assert safe_join(tmp_path, "abc") == (tmp_path / "abc").resolve()
+    for bad in ("../evil", r"..\evil"):
+        try:
+            safe_join(tmp_path, bad)
+        except ValueError:
+            continue
+        raise AssertionError(f"safe_join accepted {bad!r}")
+
+
+def test_max_pets_cap_is_shared_constant():
+    """create / fork / import 三个入口共用同一上限（以前只有 create 检查）。"""
+    assert MAX_PETS == 30

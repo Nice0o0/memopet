@@ -15,6 +15,7 @@ DIARY_MAX = 500  # 日记上限：存档与 /diary 端点都随此封顶
 DECAY_HUNGER_PER_HOUR = 0.02  # 时间流逝的代价：不喂自然会饿
 DECAY_MOOD_DRIFT_PER_HOUR = 0.02  # 心情每小时向中位回归 2%
 MAX_LOADED = 8  # GPU 上同时驻留的状态上限，超出按 LRU 卸载到 CPU
+MAX_PETS = 30  # 猫窝上限（存档 ~13MB/只，快照另计）
 AUTO_SNAPSHOT_HOURS = 24  # 自动存档间隔
 MAX_SNAPSHOTS = 3  # 每只猫保留的自动存档数
 
@@ -67,13 +68,25 @@ def backfill_meta(raw: dict) -> PetMeta:
     return meta
 
 
+# 回合标记：行首的 "User:"，或紧贴中文之后的 "User:"（模型幻觉下一轮时
+# 不写换行也不加空格：实测过 "就是这样喵User: （主人摸摸头）"）。正文里
+# 带空格的 "写 User: 加内容" 不算边界——否则一句正常回复会被拦腰砍断。
+_TURN_MARK = re.compile(r"(?:^|\n)User:|(?<=[\u4e00-\u9fff])User:")
+
+
 def apply_stop(text: str) -> tuple[str, bool]:
     """停轮规则（与 stateswap 对齐）：返回 (截断后文本, 是否停止)。
-    \\n\\n 或幻觉出的下一轮 "User:"；结尾部分 "User" 是停止符前缀，剥掉。"""
+
+    回合边界是 `\\n\\n`；模型没换行就幻觉下一轮（`User:`）时也要就地截断。
+    但**正文里提到 "User:"**（例如教用户写 prompt）不是边界——只有出现在
+    行首、或紧贴中文之后才算（见 _TURN_MARK）。结尾的部分 "User" 是
+    停止符前缀，剥掉。
+    """
     if "\n\n" in text:
         return text.split("\n\n")[0], True
-    if "User:" in text:
-        return text.split("User:")[0], True
+    m = _TURN_MARK.search(text)
+    if m is not None:
+        return text[: m.start()], True
     if text.endswith("User"):
         return text[: -len("User")], True
     return text, False

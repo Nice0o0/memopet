@@ -159,7 +159,8 @@ function renderPet(p) {
   $("bar-mood").style.width = `${Math.round(p.mood * 100)}%`;
   $("hud-day").textContent = `D${p.age_days}`;
   $("hud-persona").textContent = p.persona_id === "none" ? "BLANK" : p.persona_id.toUpperCase();
-  $("hud-mem").textContent = "12.8 MB";
+  // 状态内存随底座规格变化（1.5B ≈12.8MB / 0.4B ≈6.4MB）：用后端算出的值
+  if (p.state_mb) $("hud-mem").textContent = `${p.state_mb} MB`;
   maybeNotifyHunger(p);
 }
 
@@ -329,9 +330,14 @@ async function interact(action, text = "") {
 async function loadPersonas() {
   const { personas } = await api("/api/personas");
   const sel = $("new-persona");
-  sel.innerHTML = personas
-    .map((p) => `<option value="${p.id}">${p.id === "none" ? "白纸（冷启动）" : `🧬 ${p.name}`}</option>`)
-    .join("");
+  sel.innerHTML = "";
+  for (const p of personas) {
+    // 人格 id 来自磁盘目录名：用 DOM API 而不是拼 HTML 字符串
+    const opt = document.createElement("option");
+    opt.value = p.id;
+    opt.textContent = p.id === "none" ? "白纸（冷启动）" : `🧬 ${p.name}`;
+    sel.appendChild(opt);
+  }
 }
 
 $("btn-create").onclick = async () => {

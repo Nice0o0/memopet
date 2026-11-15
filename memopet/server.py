@@ -8,18 +8,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
 from pathlib import Path
 
 from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
+from starlette.concurrency import iterate_in_threadpool
 
 ROOT = Path(__file__).resolve().parents[1]
 
 
 class InteractRequest(BaseModel):
-    action: str  # feed / play / pet / scold / chat
+    action: str  # feed / play / pet / scold / bath / brush / chat
     text: str = ""
 
 
@@ -79,29 +81,48 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
             raise HTTPException(400, str(e))
 
     @app.post("/api/pets/{pet_id}/interact/stream")
-    def interact_stream(pet_id: str, req: InteractRequest = Body(...)):
-        """SSE 流式交互：data: {"dream"/"delta"/"reply"...} 逐帧推送。"""
+    def interact_stream(pet_id: str, req: InteractRequest = Body(...), request: Request = None):
+        """SSE 流式交互：data: {"dream"/"delta"/"reply"...} 逐帧推送。
+
+        客户端断开（关页面）时置位 cancel，生成循环在下一个 token 边界退出，
+        会话锁立刻释放——否则 `with pet.lock` 会一直占到 GC，下一只猫的
+        交互直接卡死。
+        """
         home = _home()
         try:
             home.get(pet_id)
         except KeyError as e:
             raise HTTPException(404, str(e))
 
-        def sse():
+        async def sse():
+            # 异步生成器 + iterate_in_threadpool：同步生成器跑在 worker 线程里，
+            # 事件循环可以同时检查断开状态；断开时置位 cancel，让生成循环在
+            # 下一个 token 边界自己退出（不能直接 close() 正在执行的生成器）。
+            cancel = threading.Event()
+            gen = home.interact_stream(pet_id, req.action, req.text, cancel=cancel)
             try:
-                for chunk in home.interact_stream(pet_id, req.action, req.text):
+                async for chunk in iterate_in_threadpool(gen):
+                    if request is not None and await request.is_disconnected():
+                        cancel.set()
+                        return
                     yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
             except ValueError as e:  # 流中途出错：以 error 帧收尾
-                yield "data: " + json.dumps({"error": str(e)}) + "\n\n"
+                yield "data: " + json.dumps({"error": str(e)}, ensure_ascii=False) + "\n\n"
+            finally:
+                cancel.set()
+                try:
+                    gen.close()
+                except ValueError:  # 仍在执行：cancel 已置位，等它退出
+                    pass
 
         return StreamingResponse(sse(), media_type="text/event-stream")
 
     @app.get("/api/pets/{pet_id}/save")
     def export_save(pet_id: str):
-        """导出存档：这只猫的完整大脑（12.8MB 张量 + 日记），拷给朋友即送养。"""
+        """导出存档：这只猫的完整大脑（张量 + 日记），拷给朋友即送养。"""
         home = _home()
-        pet = home.get(pet_id)
-        path = home.pets_dir / f"{pet_id}.pt"
+        pet = home.get(pet_id)  # 先查注册表：pet_id 只能是真实存在的宠物
+        path = home._path(pet.meta.pet_id)
         if not path.is_file():
             raise HTTPException(404, "save file not found")
         return FileResponse(
@@ -135,6 +156,8 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
             return _home().growth(pet_id)
         except KeyError as e:
             raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.get("/api/pets/{pet_id}/snapshots")
     def snapshots(pet_id: str):
@@ -149,6 +172,8 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
             return _home().restore_snapshot(pet_id, req.ts)
         except KeyError as e:
             raise HTTPException(404, str(e))
+        except (ValueError, RuntimeError) as e:
+            raise HTTPException(400, str(e))
 
     @app.post("/api/pets/{pet_id}/fork")
     def fork(pet_id: str, req: NameRequest = Body(...)):
@@ -156,10 +181,17 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
             return _home().fork(pet_id, req.name)
         except KeyError as e:
             raise HTTPException(404, str(e))
+        except ValueError as e:
+            raise HTTPException(400, str(e))
 
     @app.delete("/api/pets/{pet_id}")
     def delete_pet(pet_id: str):
-        if not _home().delete(pet_id):
+        # delete 内部先校验 id：非法 id 返回 404，绝不 unlink 目录外路径
+        try:
+            existed = _home().delete(pet_id)
+        except ValueError:
+            existed = False
+        if not existed:
             raise HTTPException(404, f"unknown pet {pet_id}")
         return {"ok": True}
 

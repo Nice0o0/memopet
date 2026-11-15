@@ -11,6 +11,7 @@ KV-cache 模型做不了这个玩具：它的"记忆"随对话长度无限膨胀
 from __future__ import annotations
 
 import codecs
+import contextlib
 import random
 import threading
 import time
@@ -21,7 +22,8 @@ from pathlib import Path
 import torch
 from stateswap.engine import Engine, _unique_4gram_ratio
 from stateswap.lowrank import lowrank_reconstruct, svd_truncate
-from stateswap.s0 import S0, load_base_model, load_s0_payload, make_cache
+from stateswap.s0 import S0, load_base_model, load_persona_file, load_s0_payload, make_cache
+from stateswap.safety import safe_join, validate_id
 from stateswap.tokenizer import load_tokenizer
 
 from .rules import (
@@ -33,6 +35,7 @@ from .rules import (
     DREAM_TOKENS,
     MAX_LOADED,
     MAX_NEW_TOKENS,
+    MAX_PETS,
     MAX_SNAPSHOTS,
     METER_DELTA,
     REPLAY_EVENTS,
@@ -47,6 +50,7 @@ from .rules import (
 )
 
 _STATE_KEYS = ("recurrent_state", "conv_state", "ffn_state")
+_MODEL_ROWS = 65536  # World 词表的 embedding 行数；tokenizer 只覆盖前 65530 个
 
 
 @dataclass
@@ -78,6 +82,7 @@ class PetHome:
         self.personas = discover_personas(s0_dir)
         self.pets: dict[str, MemoPet] = {}
         self._loaded: list[str] = []  # GPU 常驻 LRU（设备上的顺序）
+        self._pinned: set[str] = set()  # 正在交互/读状态：LRU 不得卸载
         self._lock = threading.Lock()
         for f in sorted(self.pets_dir.glob("*.pt")):
             try:
@@ -90,7 +95,7 @@ class PetHome:
     def _blank_cache(self, s0_path: Path | None = None):
         holder = S0(self.model).to(self.device)
         if s0_path is not None:
-            holder.load_stacked(load_s0_payload(torch.load(s0_path, map_location="cpu", weights_only=False)))
+            holder.load_stacked(load_s0_payload(load_persona_file(s0_path)))
         return make_cache(self.model, holder, detach_states=True)
 
     def _ensure_gpu(self, pet: MemoPet) -> None:
@@ -109,6 +114,13 @@ class PetHome:
         self._touch(pet.meta.pet_id)
 
     def _touch(self, pid: str) -> None:
+        """记录 LRU 顺序，并把超额的猫卸载到 CPU。
+
+        锁序：先拿 self._lock 收集候选并**释放**，再逐个尝试 pet.lock。
+        在 self._lock 内直接 acquire pet.lock 会与"持 pet.lock 再调
+        _ensure_gpu→_touch"（interact/growth/fork）形成 ABBA 死锁。
+        """
+        victims: list[MemoPet] = []
         with self._lock:
             if pid in self._loaded:
                 self._loaded.remove(pid)
@@ -118,13 +130,38 @@ class PetHome:
                 p = self.pets.get(old)
                 if p is None or p.cache is None or old == pid:
                     continue
-                if p.lock.acquire(blocking=False):  # 正在交互的猫不卸载
-                    try:
-                        self._park(p)
-                    finally:
-                        p.lock.release()
+                if p.meta.pet_id in self._pinned:
+                    # 正在交互的猫不卸载；保持 LRU 位置，等它自己释放后再淘汰
+                    self._loaded.insert(0, old)
+                    continue
+                victims.append(p)
+        for p in victims:
+            if p.lock.acquire(blocking=False):
+                try:
+                    self._park(p)
+                finally:
+                    p.lock.release()
+
+    @contextlib.contextmanager
+    def _pinned_lock(self, pet: MemoPet):
+        """持有 pet.lock 的同时把该宠物标记为 LRU 不可卸载。
+
+        交互/成长/分身读取状态期间，别的线程不能把 cache 卸载掉（否则
+        读到一半 pet.cache 变 None）。标记与加锁在同一临界区内完成，
+        避免"已加锁但还没标记"的窗口。
+        """
+        with self._lock:
+            self._pinned.add(pet.meta.pet_id)
+        try:
+            with pet.lock:
+                yield
+        finally:
+            with self._lock:
+                self._pinned.discard(pet.meta.pet_id)
 
     def _park(self, pet: MemoPet) -> None:
+        if pet.cache is None:
+            return
         pet.parked = {
             i: tuple(pet.cache[i][k].to("cpu") for k in _STATE_KEYS)
             for i in range(self.model.config.num_hidden_layers)
@@ -152,6 +189,28 @@ class PetHome:
         pet.parked = None
         self._touch(pet.meta.pet_id)
 
+    def _state_mb(self) -> float:
+        """单只猫的递归状态字节数。
+
+        recurrent 是 fp32（S₀ 拷贝保持 fp32），conv/ffn 是模型 dtype（bf16）——
+        按实际计 1.5B ≈ 12.78MB、0.4B ≈ 6.39MB，与 engine 的 memory_mb 同口径。
+        """
+        cfg = self.model.config
+        h = cfg.hidden_size
+        heads = h // cfg.head_dim
+        layers = cfg.num_hidden_layers
+        act = next(self.model.parameters()).element_size()
+        per_layer = heads * 64 * 64 * 4 + 2 * h * act
+        return layers * per_layer / 1e6
+
+    def _path(self, pet_id: str) -> Path:
+        """存档文件的唯一路径构造入口：id 校验 + 目录包含性兜底。
+
+        pet_id 可能来自导入的存档（不可信来源），以前直接拼 `pets/{id}.pt`
+        就能写到目录外（Windows 下 `..%5C..%5Csecret` 会解码成反斜杠）。
+        """
+        return safe_join(self.pets_dir, validate_id(pet_id, kind="pet_id"), suffix=".pt")
+
     def _payload(self, pet: MemoPet) -> dict:
         if pet.cache is not None:
             state = {
@@ -165,12 +224,28 @@ class PetHome:
     def _save(self, pet: MemoPet) -> None:
         if pet.meta.pet_id not in self.pets:
             return  # 已被放归：交互中删除的猫不回写存档（否则重启后僵尸复活）
-        tmp = self.pets_dir / f".{pet.meta.pet_id}.pt.tmp"
+        target = self._path(pet.meta.pet_id)
+        tmp = target.with_suffix(".pt.tmp")
         torch.save(self._payload(pet), tmp)
-        tmp.replace(self.pets_dir / f"{pet.meta.pet_id}.pt")
+        tmp.replace(target)
+
+    def _validate_state(self, state: dict) -> str | None:
+        """存档 state 的形状校验；返回错误描述（None = 通过）。
+        0.4B: (1,16,64,64) / 1.5B: (1,32,64,64)，层数同 24。"""
+        if not state:
+            return None
+        exp = (1, self.model.config.hidden_size // self.model.config.head_dim, 64, 64)
+        if len(state) != self.model.config.num_hidden_layers:
+            return f"层数 {len(state)} != {self.model.config.num_hidden_layers}"
+        for i, triple in state.items():
+            if not isinstance(triple, (tuple, list)) or len(triple) != 3:
+                return f"L{i} 状态结构异常"
+            if tuple(triple[0].shape) != exp:
+                return f"状态形状 {tuple(triple[0].shape)} 与当前底座 {exp} 不匹配"
+        return None
 
     def _adopt(self, path: Path) -> MemoPet | None:
-        payload = torch.load(path, map_location="cpu", weights_only=False)
+        payload = load_persona_file(path)  # weights_only=True：导入存档不可信
         meta = backfill_meta(payload["meta"])
         if meta.base not in ("unknown", self.base_tag):
             # 底座指纹不匹配：这只猫的大脑是别的规格模型训的，挂不上当前底座
@@ -179,20 +254,22 @@ class PetHome:
                   f"用对应底座启动即可接它回家")
             return None
         # 形状校验兜底：base=unknown 的老存档指纹缺失，靠状态形状判断
-        # （0.4B: (1,16,64,64) / 1.5B: (1,32,64,64)，层数同 24）
         state = payload.get("state") or {}
-        exp_shape = (1, self.model.config.hidden_size // self.model.config.head_dim, 64, 64)
-        if state:
-            first = next(iter(state.values()))
-            if tuple(first[0].shape) != exp_shape or len(state) != self.model.config.num_hidden_layers:
-                print(f"[memopet] 跳过 {path.name}: 状态形状 {tuple(first[0].shape)}"
-                      f"与当前底座 {exp_shape} 不匹配")
-                return None
+        err = self._validate_state(state)
+        if err:
+            print(f"[memopet] 跳过 {path.name}: {err}")
+            return None
         pet = MemoPet(meta=meta, cache=None, diary=payload["diary"], parked=state)
         self.pets[meta.pet_id] = pet
         return pet
 
     # ---------- 生命周期 ----------
+
+    def _reserve_slot(self) -> None:
+        """猫窝容量检查 + 占位（create/fork/import 共用，三者以前只有 create 检查）。"""
+        with self._lock:
+            if len(self.pets) >= MAX_PETS:
+                raise ValueError(f"猫窝满了（最多 {MAX_PETS} 只）——先放归几只吧")
 
     def create(self, name: str, persona_id: str = "none") -> dict:
         name = name.strip()[:16]
@@ -204,33 +281,36 @@ class PetHome:
         meta = PetMeta(pet_id=uuid.uuid4().hex[:10], name=name, born_at=time.time(),
                        persona_id=persona_id, last_seen=time.time(), base=self.base_tag)
         pet = MemoPet(meta=meta, cache=self._blank_cache(s0_path))
+        self._reserve_slot()
         with self._lock:
-            if len(self.pets) >= 30:
-                raise ValueError("猫窝满了（最多 30 只）——先放归几只吧")
             self.pets[meta.pet_id] = pet  # 先占位：创世生成需数秒，否则并发领养可越过上限
-        # 创世预填：把"它是谁"写进状态——这段经历永远在它脑子里
-        origin = "带着一段与生俱来的性格（烘焙好的初始状态）" if s0_path is not None else "作为一张白纸"
-        genesis = (
-            f"你是一只电子小猫，名字叫「{name}」，{origin}。你的记忆保存在一个递归状态张量里，"
-            f"主人做的每一件事都会写进你的脑子，慢慢塑造你的性格。\n"
-            f"今天是你们相遇的第一天，主人把你从屏幕里领了出来。\n\n"
-            f"User: （你睁开了眼睛，第一次看到了主人）你好呀，小家伙。\n\nAssistant: "
-        )
         try:
-            ids = self.tok.encode(genesis)
-            with torch.no_grad():
-                out = self.model(
-                    input_ids=torch.tensor([ids], device=self.device),
-                    past_key_values=pet.cache, use_cache=True,
+            # 创世预填：把"它是谁"写进状态——这段经历永远在它脑子里。
+            # 全程持锁：占位后列表里就能看到这只猫，若此刻被并发 interact 抢到
+            # 同一个 cache，创世 prefill 与交互写入会互相踩。
+            with self._pinned_lock(pet):
+                origin = ("带着一段与生俱来的性格（烘焙好的初始状态）" if s0_path is not None
+                          else "作为一张白纸")
+                genesis = (
+                    f"你是一只电子小猫，名字叫「{name}」，{origin}。你的记忆保存在一个递归状态张量里，"
+                    f"主人做的每一件事都会写进你的脑子，慢慢塑造你的性格。\n"
+                    f"今天是你们相遇的第一天，主人把你从屏幕里领了出来。\n\n"
+                    f"User: （你睁开了眼睛，第一次看到了主人）你好呀，小家伙。\n\nAssistant: "
                 )
-            reply = self._generate(pet, out, prompt_ids=ids)
+                ids = self.tok.encode(genesis)
+                with torch.no_grad():
+                    out = self.model(
+                        input_ids=torch.tensor([ids], device=self.device),
+                        past_key_values=pet.cache, use_cache=True,
+                    )
+                reply = self._generate(pet, out, prompt_ids=ids)
+                pet.diary.append({"t": time.time(), "label": "出生：被主人领回家", "reply": reply})
+                self._save(pet)
+                self._save_birth(pet)  # 出生大脑（rank-4 压缩，~1.6MB）供"成长档案"对比
         except Exception:
             with self._lock:
                 self.pets.pop(meta.pet_id, None)  # 创世失败：让出名额
             raise
-        pet.diary.append({"t": time.time(), "label": "出生：被主人领回家", "reply": reply})
-        self._save(pet)
-        self._save_birth(pet)  # 出生大脑（rank-4 压缩，~1.6MB）供"成长档案"对比
         return self.describe(pet)
 
     def _save_birth(self, pet: MemoPet) -> None:
@@ -238,16 +318,20 @@ class PetHome:
         cur = torch.stack([pet.cache[i]["recurrent_state"][0] for i in range(self.model.config.num_hidden_layers)])
         payload = svd_truncate(cur.float(), 4)
         payload["meta"] = {"pet_id": pet.meta.pet_id, "persona": pet.meta.persona_id}
-        torch.save(payload, self.births_dir / f"{pet.meta.pet_id}.rank4.pt")
+        torch.save(payload, self._birth_path(pet.meta.pet_id))
+
+    def _birth_path(self, pet_id: str) -> Path:
+        pid = validate_id(pet_id, kind="pet_id")
+        return safe_join(self.births_dir, pid, suffix=".rank4.pt")
 
     def growth(self, pet_id: str) -> dict:
         """成长档案：当前大脑 vs 出生大脑的逐层余弦——"这只猫被你养成了什么样"。"""
         pet = self.get(pet_id)
-        birth_path = self.births_dir / f"{pet.meta.pet_id}.rank4.pt"
+        birth_path = self._birth_path(pet.meta.pet_id)
         if not birth_path.exists():
             return {"layers": [], "mean_cos": None, "note": "出生大脑未记录"}
-        birth = lowrank_reconstruct(torch.load(birth_path, map_location="cpu", weights_only=False))
-        with pet.lock:
+        birth = lowrank_reconstruct(load_persona_file(birth_path))
+        with self._pinned_lock(pet):
             snap = self._snapshot(pet)
             cur = torch.stack([rec[0].float() for rec, _, _ in snap])
         layers = []
@@ -261,6 +345,7 @@ class PetHome:
 
     def fork(self, pet_id: str, new_name: str) -> dict:
         src = self.get(pet_id)
+        self._reserve_slot()
         meta = PetMeta(
             pet_id=uuid.uuid4().hex[:10],
             name=(new_name.strip() or src.meta.name + "的分身")[:16],
@@ -270,9 +355,12 @@ class PetHome:
             last_seen=time.time(), base=src.meta.base,
         )
         pet = MemoPet(meta=meta, cache=self._blank_cache(), diary=list(src.diary))
-        with src.lock:  # 快照必须拿源宠物的锁，防止拷到正在交互中的一半状态
+        with self._pinned_lock(src):  # 快照必须拿源宠物的锁，防止拷到正在交互中的一半状态
             src_snap = self._snapshot(src)
-        self._restore(pet, src_snap)  # 大脑 = 源宠物此刻状态的完整拷贝
+        try:
+            self._restore(pet, src_snap)  # 大脑 = 源宠物此刻状态的完整拷贝
+        except Exception:
+            raise
         with self._lock:
             self.pets[meta.pet_id] = pet
         self._save(pet)
@@ -280,16 +368,24 @@ class PetHome:
         return self.describe(pet)
 
     def delete(self, pet_id: str) -> bool:
+        # 先校验 id 再动任何路径：以前 pets.pop 失败也会继续 unlink，
+        # 一条 `..%5C..%5Csecret` 的 DELETE 就能删到存档目录之外。
+        pid = validate_id(pet_id, kind="pet_id")
         with self._lock:
-            existed = self.pets.pop(pet_id, None) is not None
-            if pet_id in self._loaded:
-                self._loaded.remove(pet_id)
-        (self.pets_dir / f"{pet_id}.pt").unlink(missing_ok=True)
-        (self.births_dir / f"{pet_id}.rank4.pt").unlink(missing_ok=True)
-        snap_dir = self.snapshots_dir / pet_id
-        if snap_dir.exists():
-            for f in snap_dir.glob("*.pt"):
-                f.unlink(missing_ok=True)
+            existed = self.pets.pop(pid, None) is not None
+            if pid in self._loaded:
+                self._loaded.remove(pid)
+            self._pinned.discard(pid)
+        try:
+            self._path(pid).unlink(missing_ok=True)
+            self._birth_path(pid).unlink(missing_ok=True)
+            snap_dir = safe_join(self.snapshots_dir, pid)
+            if snap_dir.is_dir():
+                for f in snap_dir.glob("*.pt"):
+                    f.unlink(missing_ok=True)
+                snap_dir.rmdir()
+        except ValueError:
+            pass  # 非法 id：注册表里本来也没有它
         return existed
 
     def get(self, pet_id: str) -> MemoPet:
@@ -310,6 +406,8 @@ class PetHome:
             "diary_len": len(pet.diary),
             "persona_id": m.persona_id,
             "dreams": m.dreams,
+            # 状态内存随底座规格变化（1.5B ≈12.8MB / 0.4B ≈6.4MB）：前端 HUD 用它
+            "state_mb": round(self._state_mb(), 2),
         }
 
     def list(self) -> list[dict]:
@@ -319,9 +417,13 @@ class PetHome:
 
     # ---------- 自动存档 / 时光倒流 ----------
 
+    def _snapshot_dir(self, pet_id: str) -> Path:
+        pid = validate_id(pet_id, kind="pet_id")
+        return safe_join(self.snapshots_dir, pid)
+
     def _write_snapshot(self, pet: MemoPet) -> None:
-        d = self.snapshots_dir / pet.meta.pet_id
-        d.mkdir(exist_ok=True)
+        d = self._snapshot_dir(pet.meta.pet_id)
+        d.mkdir(parents=True, exist_ok=True)
         ts = int(time.time())
         torch.save(self._payload(pet), d / f"{ts}.pt")
         files = sorted(d.glob("*.pt"))
@@ -330,7 +432,7 @@ class PetHome:
 
     def snapshots(self, pet_id: str) -> list[dict]:
         self.get(pet_id)
-        d = self.snapshots_dir / pet_id
+        d = self._snapshot_dir(pet_id)
         if not d.exists():
             return []
         return [
@@ -340,14 +442,20 @@ class PetHome:
 
     def restore_snapshot(self, pet_id: str, ts: int) -> dict:
         pet = self.get(pet_id)
-        path = self.snapshots_dir / pet_id / f"{ts}.pt"
+        path = self._snapshot_dir(pet_id) / f"{int(ts)}.pt"
         if not path.exists():
             raise KeyError(f"unknown snapshot {ts}")
-        payload = torch.load(path, map_location="cpu", weights_only=False)
-        with pet.lock:
-            pet.meta = backfill_meta(payload["meta"])
+        payload = load_persona_file(path)
+        new_meta = backfill_meta(payload["meta"])
+        state = payload.get("state") or {}
+        # 跨底座/手工放入的快照会在交互中途才炸（copy_ 尺寸不匹配）：
+        # 读档时就校验，失败报 400 而不是留下一个坏的内核状态
+        if new_meta.base not in ("unknown", self.base_tag) or self._validate_state(state):
+            raise ValueError("snapshot does not match this base model")
+        with self._pinned_lock(pet):
+            pet.meta = new_meta
             pet.diary = payload["diary"]
-            pet.parked = payload["state"]
+            pet.parked = state
             pet.cache = None
             self._save(pet)
         return self.describe(pet)
@@ -355,14 +463,20 @@ class PetHome:
     # ---------- 交互 ----------
 
     def _gen_deltas(self, pet: MemoPet, out, prompt_ids: list[int],
-                    max_tokens: int = MAX_NEW_TOKENS):
+                    max_tokens: int = MAX_NEW_TOKENS,
+                    cancel: threading.Event | None = None):
         """逐 token 采样并 yield 增量文本；停轮条件走 rules.apply_stop，
-        停止前不再把 token 喂回状态。截断发生在增量产生之后。"""
+        停止前不再把 token 喂回状态。截断发生在增量产生之后。
+        cancel 是协作式取消：客户端断开时由服务层置位，下一个 token 边界退出。"""
         inc = codecs.getincrementaldecoder("utf-8")(errors="replace")
         text, recent = "", list(prompt_ids)
         with torch.no_grad():
             for _ in range(max_tokens):
+                if cancel is not None and cancel.is_set():
+                    return
                 nxt = Engine._sample(None, out.logits[0, -1], 0.8, 0.8, recent, 1.25, 8)
+                if nxt >= len(self.tok.id_to_bytes):
+                    return  # 词表尾部是 tokenizer 缺口，按停轮处理
                 recent.append(nxt)
                 new_text, stop = apply_stop(text + inc.decode(self.tok.id_to_bytes[nxt]))
                 if stop:
@@ -408,24 +522,29 @@ class PetHome:
             last = chunk
         return last
 
-    def interact_stream(self, pet_id: str, action: str, text: str = ""):
+    def interact_stream(self, pet_id: str, action: str, text: str = "",
+                        cancel: threading.Event | None = None):
         """流式交互：先 yield {"dream"}（若有），再逐字 yield {"delta"}，
         最终帧带 {"reply", "degenerated", **describe}。退化时已流出的文本
-        由最终帧的替换文案覆盖（状态已回滚）。"""
+        由最终帧的替换文案覆盖（状态已回滚）。
+        cancel 是协作式取消：客户端断开时由服务层置位，生成循环在下一个
+        token 边界退出（同步生成器不能被别的线程 close()）。"""
         pet = self.get(pet_id)
-        with pet.lock:
+        with self._pinned_lock(pet):
             self._ensure_gpu(pet)
             now = time.time()
             prev_seen = pet.meta.last_seen
             gap_hours = max(0.0, now - prev_seen) / 3600 if prev_seen else 0.0
+            # 时间流逝的代价：不喂自然会饿、心情回归中位。
+            # 必须在做梦之前扣：梦的提示词会写身体感受（"睡了 2 天"却还"很饱"
+            # 会让梦的内容前后矛盾）。
+            decay_meters(pet.meta, gap_hours)
             # 睡了一觉（间隔超过梦阈值）→ 醒来先做梦，梦写进状态与日记
             dream = None
             if (prev_seen > 0 and pet.meta.interactions >= 1
                     and now - prev_seen >= self.dream_gap_sec):
                 dream = self._dream(pet, gap_hours)
             pet.meta.last_seen = now
-            # 时间流逝的代价：不喂自然会饿、心情回归中位（作用于动作加成之前）
-            decay_meters(pet.meta, gap_hours)
             if dream:
                 yield {"dream": dream}
             snap = self._snapshot(pet)  # 退化护栏：本轮开始前的大脑快照
@@ -451,9 +570,11 @@ class PetHome:
                     past_key_values=pet.cache, use_cache=True,
                 )
             reply = ""
-            for delta in self._gen_deltas(pet, out, ids):
+            for delta in self._gen_deltas(pet, out, ids, cancel=cancel):
                 reply += delta
                 yield {"delta": delta}
+            if cancel is not None and cancel.is_set():
+                return  # 客户端已离开：不写日记、不加互动数（状态保留已生成部分）
             degenerated = (
                 len(reply) >= DEGEN_MIN_CHARS
                 and _unique_4gram_ratio(reply) < DEGEN_MAX_UQ4
@@ -479,19 +600,31 @@ class PetHome:
             yield {"reply": reply, "degenerated": False, "dream": dream, **self.describe(pet)}
 
     def import_save(self, content: bytes) -> dict:
-        """导入存档（把朋友送的猫接回家）。注意 torch.load(weights_only=False)
-        有反序列化风险——只导入可信来源的存档（本地玩具项目，README 已注明）。"""
+        """导入存档（把朋友送的猫接回家）。
+
+        存档是不可信输入：torch.load 走 weights_only=True（禁止任意 pickle
+        执行），pet_id 过 ASCII 校验后才拼路径（否则 `../../x` 能写出目录外）。
+        """
         import io
 
-        payload = torch.load(io.BytesIO(content), map_location="cpu", weights_only=False)
+        payload = load_persona_file(io.BytesIO(content))
         meta = backfill_meta(payload["meta"])  # 缺字段即格式不符，抛异常
-        if meta.pet_id in self.pets:  # 与在住猫撞号：换新 id 入住，不覆盖原猫
-            meta.pet_id = uuid.uuid4().hex[:10]
-            payload["meta"]["pet_id"] = meta.pet_id
-        path = self.pets_dir / f"{meta.pet_id}.pt"
+        pid = meta.pet_id
+        try:
+            pid = validate_id(pid, kind="pet_id")
+        except ValueError as e:
+            raise ValueError(f"存档里的 pet_id 非法: {e}")
+        if pid in self.pets:  # 与在住猫撞号：换新 id 入住，不覆盖原猫
+            pid = uuid.uuid4().hex[:10]
+            payload["meta"]["pet_id"] = pid
+        self._reserve_slot()
+        path = self._path(pid)
         torch.save(payload, path)
         try:
-            return self.describe(self._adopt(path))
+            pet = self._adopt(path)
+            if pet is None:
+                raise ValueError("存档与当前底座不匹配（底座指纹或状态形状不符）")
+            return self.describe(pet)
         except Exception:
             path.unlink(missing_ok=True)  # 坏存档不留孤儿文件（否则每次启动都报一次跳过）
             raise
