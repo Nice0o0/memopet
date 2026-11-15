@@ -126,8 +126,14 @@ def test_dream_prompt_excludes_previous_dreams_and_mentions_state():
 # ---------- 路径安全（宠物 id 来自不可信存档）----------
 
 def test_validate_id_rejects_traversal():
-    r"""pet_id 会拼成 pets/<id>.pt：`..\..\secret` 在 Windows 上能删到目录外。"""
-    from stateswap.safety import validate_id
+    r"""pet_id 会拼成 pets/<id>.pt：`..\..\secret` 在 Windows 上能删到目录外。
+
+    stateswap 是运行时依赖（memopet 复用它的引擎/分词器）。CI 只装 ruff+pytest
+    （见 .github/workflows/ci.yml：这个仓库承诺"纯逻辑不依赖 GPU/stateswap"），
+    所以这里条件跳过；本地（有 stateswap 的环境）会真正执行。
+    """
+    pytest = __import__("pytest")
+    validate_id = pytest.importorskip("stateswap.safety").validate_id
 
     for bad in (r"..\victim", "../victim", "..", "a b", "", "x" * 40):
         try:
@@ -139,7 +145,8 @@ def test_validate_id_rejects_traversal():
 
 
 def test_safe_join_blocks_escape(tmp_path):
-    from stateswap.safety import safe_join
+    pytest = __import__("pytest")
+    safe_join = pytest.importorskip("stateswap.safety").safe_join
 
     assert safe_join(tmp_path, "abc") == (tmp_path / "abc").resolve()
     for bad in ("../evil", r"..\evil"):
