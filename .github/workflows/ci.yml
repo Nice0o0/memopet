@@ -16,7 +16,7 @@ jobs:
       - name: Ruff
         run: |
           pip install ruff
-          ruff check memopet tests
+          ruff check memopet tests tools
       - name: Compile check
         run: python -m compileall memopet
       - name: Tests (pure logic, no GPU)

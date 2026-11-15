@@ -3,7 +3,7 @@
 [![CI](https://github.com/Nice0o0/memopet/actions/workflows/ci.yml/badge.svg)](https://github.com/Nice0o0/memopet/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-**一只以 RWKV-7 递归状态为大脑的电子宠物：它的记忆是一个 12.8MB 的张量。**
+**一只以 RWKV-7 递归状态为大脑的电子宠物：它的记忆是一个 12.8MB 的张量**（0.4B 档位为 6.4MB——HUD 会按底座实际计算）。
 
 *A virtual pet whose brain is a single RWKV-7 recurrent-state tensor — save it, fork it, carry it away.*
 
@@ -105,7 +105,7 @@ curl -X POST localhost:8001/api/pets/<id>/interact -H "Content-Type: application
 - [x] 出生人格：领养时注入训练好的 S₀（neko 系开箱即猫娘；factory 定制专属语料待 LLM key）
 - [x] 梦机制：隔太久回来先做梦，梦写进状态成为记忆
 - [x] 存档导出/导入（把分身送给朋友）
-- [ ] 0.4B 档位（手机/核显也能养）
+- [x] 0.4B 档位（`--model models/rwkv7-0.4b-world-hf`；存档按底座指纹隔离，各养各的）
 
 ## 致谢
 
