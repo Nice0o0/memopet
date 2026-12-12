@@ -65,7 +65,7 @@ def probe(home: PetHome, pet_id: str, text: str, max_new: int = 96) -> dict:
             input_ids=torch.tensor([ids], device=home.device),
             past_key_values=pet.cache, use_cache=True,
         )
-    reply = home._generate(pet, out, prompt_ids=ids)
+    reply = home._generate(pet, out, prompt_ids=ids, max_tokens=max_new)
     return {"prompt": text, "reply": reply,
             "hit": any(m in reply for m in ("喵", "主人", "本喵", "小鱼干"))}
 
@@ -106,7 +106,8 @@ def main() -> None:
     home._restore(pet, snap0)  # 探针污染回滚：梦从 as-found 状态出发
 
     # ---- ② 梦（treatment） ----
-    dream = home._dream(pet, max(0.001, idle_days * 24 or 1))
+    gap_hours = idle_days * 24 if idle_days else 1.0
+    dream = home._dream(pet, max(0.001, gap_hours))
     result["dream"] = dream
     print(f"dream: {(dream or '(degenerate, skipped)')[:80]}")
 

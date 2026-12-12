@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # MemoPet 一键启动（Linux/macOS）：前置为同级 ../rwkv 检出
-cd "$(dirname "$0")"
+cd "$(dirname "$0")" || exit 1
 
 PY=../rwkv/.venv/bin/python
 [ -x ../rwkv/.venv312/bin/python ] && PY=../rwkv/.venv312/bin/python
@@ -10,4 +10,4 @@ if [ ! -x "$PY" ]; then
 fi
 
 echo "[memopet] WebUI: http://127.0.0.1:8001"
-exec "$PY" -m memopet.server --port 8001
+exec "$PY" -m memopet.server --port 8001 "$@"

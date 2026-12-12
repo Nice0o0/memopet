@@ -20,7 +20,10 @@ from memopet.rules import (  # noqa: E402
     decay_meters,
     discover_personas,
     dream_prompt,
+    is_valid_action,
     meters_hint,
+    sanitize_download_name,
+    select_lru_evictions,
     trim_diary,
 )
 
@@ -34,6 +37,10 @@ def test_apply_stop_turn_boundary():
 def test_apply_stop_hallucinated_user_turn():
     # 模型没换行就幻觉下一轮：就地截断（真实 smoke 测试里抓到的 bug）
     assert apply_stop("就是这样喵User: （主人摸摸头）") == ("就是这样喵", True)
+    # 紧贴中文标点或波浪线之后的 User: 也应截断
+    assert apply_stop("好开心！User: 喂食") == ("好开心！", True)
+    assert apply_stop("（摇尾巴）User: 摸摸") == ("（摇尾巴）", True)
+    assert apply_stop("喵~User: 玩") == ("喵~", True)
 
 
 def test_apply_stop_ignores_inline_mention():
@@ -45,6 +52,7 @@ def test_apply_stop_ignores_inline_mention():
 
 def test_apply_stop_newline_boundary():
     assert apply_stop("第一行内容\nUser: 第二行") == ("第一行内容", True)
+    assert apply_stop("第一行内容\nUser") == ("第一行内容", True)
 
 
 def test_apply_stop_partial_stop_token():
@@ -107,6 +115,28 @@ def test_backfill_meta_old_save():
     assert m.last_seen == 123.0
 
 
+def test_backfill_meta_handles_extra_fields_none_and_out_of_range():
+    raw = {
+        "pet_id": "abc",
+        "name": "年糕",
+        "born_at": 123.0,
+        "last_seen": None,
+        "hunger": 99.0,
+        "mood": float("nan"),
+        "future_field": "ignored",
+    }
+    m = backfill_meta(raw)
+    assert m.last_seen == 123.0
+    assert m.hunger == 1.0
+    assert m.mood == 0.55
+
+
+def test_backfill_meta_rejects_non_dict():
+    pytest = __import__("pytest")
+    with pytest.raises(ValueError):
+        backfill_meta("not-a-dict")  # type: ignore[arg-type]
+
+
 # ---------- 梦提示词 ----------
 
 def test_dream_prompt_excludes_previous_dreams_and_mentions_state():
@@ -121,6 +151,64 @@ def test_dream_prompt_excludes_previous_dreams_and_mentions_state():
     assert "梦到鱼干山" not in prompt  # 梦里不套梦
     assert "睡了大约 2 天" in prompt
     assert "很饿" in prompt
+
+
+def test_dream_prompt_empty_real_diary():
+    meta = PetMeta(pet_id="t", name="t", born_at=0.0, hunger=0.5, mood=0.5)
+    prompt = dream_prompt([{"t": 1, "label": "做了一个梦", "reply": "旧梦"}], meta, 10.0, "（你睡着了……）")
+    assert "最近的相处回忆" not in prompt
+    assert "你睡了一觉" in prompt
+
+
+# ---------- LRU 淘汰（回归：pinned 位于队首不死循环） ----------
+
+def test_select_lru_evictions_skips_pinned_without_hanging():
+    loaded = ["p1", "p2", "p3", "p4"]
+    pinned = {"p1"}  # 队首被钉住：旧 while 循环会 pop(0)+insert(0) 死循环
+    kept, victims = select_lru_evictions(
+        loaded, keep_id="p5", max_loaded=3,
+        is_pinned=pinned.__contains__,
+        is_resident=lambda _: True,
+    )
+    assert victims == ["p2", "p3"]
+    assert kept == ["p1", "p4", "p5"]
+
+
+def test_select_lru_evictions_all_pinned_terminates():
+    loaded = ["p1", "p2", "p3"]
+    pinned = {"p1", "p2", "p3"}
+    kept, victims = select_lru_evictions(
+        loaded, keep_id="p4", max_loaded=2,
+        is_pinned=pinned.__contains__,
+        is_resident=lambda _: True,
+    )
+    assert victims == []
+    assert kept == ["p1", "p2", "p3", "p4"]
+
+
+def test_select_lru_evictions_prunes_non_resident():
+    loaded = ["gone", "p1", "p2"]
+    resident = {"p1", "p2", "p3"}
+    kept, victims = select_lru_evictions(
+        loaded, keep_id="p3", max_loaded=3,
+        is_pinned=lambda _: False,
+        is_resident=resident.__contains__,
+    )
+    assert victims == []
+    assert kept == ["p1", "p2", "p3"]
+
+
+# ---------- 动作校验与文件名清理 ----------
+
+def test_is_valid_action():
+    assert is_valid_action("feed") and is_valid_action("chat") and is_valid_action("brush")
+    assert not is_valid_action("explode") and not is_valid_action("")
+
+
+def test_sanitize_download_name():
+    assert sanitize_download_name("年糕") == "年糕"
+    assert sanitize_download_name('a/b\\c:"*?\r\n') == "a_b_c_"
+    assert sanitize_download_name("...", fallback="abc123") == "abc123"
 
 
 # ---------- 路径安全（宠物 id 来自不可信存档）----------

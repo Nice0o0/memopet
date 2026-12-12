@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import threading
 from pathlib import Path
@@ -15,9 +16,12 @@ from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-from starlette.concurrency import iterate_in_threadpool
+from starlette.concurrency import iterate_in_threadpool, run_in_threadpool
+
+from .rules import is_valid_action, sanitize_download_name
 
 ROOT = Path(__file__).resolve().parents[1]
+MAX_IMPORT_BYTES = 64 * 1024 * 1024
 
 
 class InteractRequest(BaseModel):
@@ -36,15 +40,19 @@ class RestoreRequest(BaseModel):
 
 def create_app(model_dir: str, vocab: str, pets_dir: str,
                s0_dir: str | None = None, dream_gap_hours: float = 6.0) -> FastAPI:
-    app = FastAPI(title="memopet", version="0.1.0")
     state = {"home": None}
 
-    @app.on_event("startup")
-    def _startup():
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: FastAPI):
         from .pet import PetHome
 
-        state["home"] = PetHome(model_dir, vocab, pets_dir,
-                                s0_dir=s0_dir, dream_gap_hours=dream_gap_hours)
+        state["home"] = await run_in_threadpool(
+            PetHome, model_dir, vocab, pets_dir,
+            s0_dir=s0_dir, dream_gap_hours=dream_gap_hours,
+        )
+        yield
+
+    app = FastAPI(title="memopet", version="0.1.0", lifespan=lifespan)
 
     @app.get("/health")
     def health():
@@ -81,7 +89,7 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
             raise HTTPException(400, str(e))
 
     @app.post("/api/pets/{pet_id}/interact/stream")
-    def interact_stream(pet_id: str, req: InteractRequest = Body(...), request: Request = None):
+    def interact_stream(pet_id: str, request: Request, req: InteractRequest = Body(...)):
         """SSE 流式交互：data: {"dream"/"delta"/"reply"...} 逐帧推送。
 
         客户端断开（关页面）时置位 cancel，生成循环在下一个 token 边界退出，
@@ -89,6 +97,8 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
         交互直接卡死。
         """
         home = _home()
+        if not is_valid_action(req.action):
+            raise HTTPException(400, f"unknown action {req.action}")
         try:
             home.get(pet_id)
         except KeyError as e:
@@ -102,11 +112,11 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
             gen = home.interact_stream(pet_id, req.action, req.text, cancel=cancel)
             try:
                 async for chunk in iterate_in_threadpool(gen):
-                    if request is not None and await request.is_disconnected():
+                    if await request.is_disconnected():
                         cancel.set()
                         return
                     yield "data: " + json.dumps(chunk, ensure_ascii=False) + "\n\n"
-            except ValueError as e:  # 流中途出错：以 error 帧收尾
+            except (ValueError, KeyError) as e:  # 流中途出错：以 error 帧收尾
                 yield "data: " + json.dumps({"error": str(e)}, ensure_ascii=False) + "\n\n"
             finally:
                 cancel.set()
@@ -115,39 +125,60 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
                 except ValueError:  # 仍在执行：cancel 已置位，等它退出
                     pass
 
-        return StreamingResponse(sse(), media_type="text/event-stream")
+        return StreamingResponse(
+            sse(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+        )
 
     @app.get("/api/pets/{pet_id}/save")
     def export_save(pet_id: str):
         """导出存档：这只猫的完整大脑（张量 + 日记），拷给朋友即送养。"""
         home = _home()
-        pet = home.get(pet_id)  # 先查注册表：pet_id 只能是真实存在的宠物
+        try:
+            pet = home.get(pet_id)  # 先查注册表：pet_id 只能是真实存在的宠物
+        except KeyError as e:
+            raise HTTPException(404, str(e))
         path = home._path(pet.meta.pet_id)
         if not path.is_file():
             raise HTTPException(404, "save file not found")
+        safe_name = sanitize_download_name(pet.meta.name, fallback=pet.meta.pet_id)
         return FileResponse(
-            path, filename=f"{pet.meta.name}.memopet.pt",
+            path, filename=f"{safe_name}.memopet.pt",
             media_type="application/octet-stream",
         )
 
     @app.post("/api/pets/import")
     async def import_save(request: Request):
-        """导入存档：raw body 放 .pt 字节（前端直接 PUT 文件内容，免 multipart 依赖）。
-        仅限可信来源——torch.load(weights_only=False) 有反序列化风险。"""
-        content = await request.body()
-        if not content:
+        """导入存档：raw body 放 .pt 字节（前端直接 POST 文件内容，免 multipart 依赖）。
+        反序列化走 weights_only=True，并在流式读取阶段即限制 64MB 上限。"""
+        home = _home()
+        cl = request.headers.get("content-length")
+        if cl is not None:
+            try:
+                if int(cl) > MAX_IMPORT_BYTES:
+                    raise HTTPException(400, "file too large (max 64MB)")
+            except ValueError:
+                pass
+        chunks = bytearray()
+        async for chunk in request.stream():
+            chunks.extend(chunk)
+            if len(chunks) > MAX_IMPORT_BYTES:
+                raise HTTPException(400, "file too large (max 64MB)")
+        if not chunks:
             raise HTTPException(400, "empty body")
-        if len(content) > 64 * 1024 * 1024:
-            raise HTTPException(400, "file too large (max 64MB)")
         try:
-            return _home().import_save(content)
+            return await run_in_threadpool(home.import_save, bytes(chunks))
         except Exception as e:  # noqa: BLE001 —— 格式/损坏统一 400
             raise HTTPException(400, f"不是有效的 memopet 存档: {e}")
 
     @app.get("/api/pets/{pet_id}/diary")
     def diary(pet_id: str):
-        pet = _home().get(pet_id)
-        return {"diary": pet.diary[-100:]}  # 端点只回最近 100 条，完整日记在存档里
+        try:
+            pet = _home().get(pet_id)
+        except KeyError as e:
+            raise HTTPException(404, str(e))
+        return {"diary": list(pet.diary)[-100:]}  # 端点只回最近 100 条，完整日记在存档里
 
     @app.get("/api/pets/{pet_id}/growth")
     def growth(pet_id: str):

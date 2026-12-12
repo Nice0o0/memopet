@@ -13,6 +13,7 @@ from __future__ import annotations
 import codecs
 import contextlib
 import random
+import shutil
 import threading
 import time
 import uuid
@@ -45,12 +46,13 @@ from .rules import (
     decay_meters,
     discover_personas,
     dream_prompt,
+    is_valid_action,
     meters_hint,
+    select_lru_evictions,
     trim_diary,
 )
 
 _STATE_KEYS = ("recurrent_state", "conv_state", "ffn_state")
-_MODEL_ROWS = 65536  # World 词表的 embedding 行数；tokenizer 只覆盖前 65530 个
 
 
 @dataclass
@@ -82,7 +84,7 @@ class PetHome:
         self.personas = discover_personas(s0_dir)
         self.pets: dict[str, MemoPet] = {}
         self._loaded: list[str] = []  # GPU 常驻 LRU（设备上的顺序）
-        self._pinned: set[str] = set()  # 正在交互/读状态：LRU 不得卸载
+        self._pinned: dict[str, int] = {}  # 引用计数：正在交互/读状态时 LRU 不得卸载
         self._lock = threading.Lock()
         for f in sorted(self.pets_dir.glob("*.pt")):
             try:
@@ -120,44 +122,56 @@ class PetHome:
         在 self._lock 内直接 acquire pet.lock 会与"持 pet.lock 再调
         _ensure_gpu→_touch"（interact/growth/fork）形成 ABBA 死锁。
         """
-        victims: list[MemoPet] = []
         with self._lock:
-            if pid in self._loaded:
-                self._loaded.remove(pid)
-            self._loaded.append(pid)
-            while len(self._loaded) > MAX_LOADED:
-                old = self._loaded.pop(0)
-                p = self.pets.get(old)
-                if p is None or p.cache is None or old == pid:
-                    continue
-                if p.meta.pet_id in self._pinned:
-                    # 正在交互的猫不卸载；保持 LRU 位置，等它自己释放后再淘汰
-                    self._loaded.insert(0, old)
-                    continue
-                victims.append(p)
+            self._loaded, victim_ids = select_lru_evictions(
+                self._loaded,
+                keep_id=pid,
+                max_loaded=MAX_LOADED,
+                is_pinned=lambda x: self._pinned.get(x, 0) > 0,
+                is_resident=lambda x: (p := self.pets.get(x)) is not None and p.cache is not None,
+            )
+            victims = [p for vid in victim_ids if (p := self.pets.get(vid)) is not None]
         for p in victims:
+            vid = p.meta.pet_id
             if p.lock.acquire(blocking=False):
                 try:
-                    self._park(p)
+                    with self._lock:
+                        evict = self._pinned.get(vid, 0) == 0 and vid in self.pets
+                    if evict:
+                        self._park(p)
+                    else:
+                        with self._lock:
+                            if p.cache is not None and vid in self.pets and vid not in self._loaded:
+                                self._loaded.insert(0, vid)
                 finally:
                     p.lock.release()
+            else:
+                # 另一个线程刚抢到 p.lock：保留在 _loaded 里避免 GPU 泄漏
+                with self._lock:
+                    if p.cache is not None and vid in self.pets and vid not in self._loaded:
+                        self._loaded.insert(0, vid)
 
     @contextlib.contextmanager
     def _pinned_lock(self, pet: MemoPet):
-        """持有 pet.lock 的同时把该宠物标记为 LRU 不可卸载。
+        """持有 pet.lock 的同时把该宠物标记为 LRU 不可卸载（引用计数支持并发等待者）。
 
         交互/成长/分身读取状态期间，别的线程不能把 cache 卸载掉（否则
-        读到一半 pet.cache 变 None）。标记与加锁在同一临界区内完成，
-        避免"已加锁但还没标记"的窗口。
+        读到一半 pet.cache 变 None）。计数递增与加锁解耦自 self._lock，
+        避免死锁且不因前一个等待者退出而过早解除标记。
         """
+        pid = pet.meta.pet_id
         with self._lock:
-            self._pinned.add(pet.meta.pet_id)
+            self._pinned[pid] = self._pinned.get(pid, 0) + 1
         try:
             with pet.lock:
                 yield
         finally:
             with self._lock:
-                self._pinned.discard(pet.meta.pet_id)
+                cnt = self._pinned.get(pid, 0) - 1
+                if cnt <= 0:
+                    self._pinned.pop(pid, None)
+                else:
+                    self._pinned[pid] = cnt
 
     def _park(self, pet: MemoPet) -> None:
         if pet.cache is None:
@@ -197,10 +211,11 @@ class PetHome:
         """
         cfg = self.model.config
         h = cfg.hidden_size
-        heads = h // cfg.head_dim
+        head_dim = cfg.head_dim
+        heads = h // head_dim
         layers = cfg.num_hidden_layers
         act = next(self.model.parameters()).element_size()
-        per_layer = heads * 64 * 64 * 4 + 2 * h * act
+        per_layer = heads * head_dim * head_dim * 4 + 2 * h * act
         return layers * per_layer / 1e6
 
     def _path(self, pet_id: str) -> Path:
@@ -222,31 +237,64 @@ class PetHome:
         return {"meta": asdict(pet.meta), "diary": trim_diary(pet.diary), "state": state}
 
     def _save(self, pet: MemoPet) -> None:
-        if pet.meta.pet_id not in self.pets:
-            return  # 已被放归：交互中删除的猫不回写存档（否则重启后僵尸复活）
-        target = self._path(pet.meta.pet_id)
+        pid = pet.meta.pet_id
+        with self._lock:
+            if pid not in self.pets:
+                return  # 已被放归：交互中删除的猫不回写存档（否则重启后僵尸复活）
+        target = self._path(pid)
         tmp = target.with_suffix(".pt.tmp")
-        torch.save(self._payload(pet), tmp)
-        tmp.replace(target)
+        try:
+            torch.save(self._payload(pet), tmp)
+            with self._lock:
+                if pid not in self.pets:
+                    tmp.unlink(missing_ok=True)
+                    return
+                tmp.replace(target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
-    def _validate_state(self, state: dict) -> str | None:
+    def _validate_diary(self, diary: object) -> list:
+        if not isinstance(diary, list) or not all(isinstance(e, dict) for e in diary):
+            raise ValueError("存档里的 diary 格式异常")
+        return trim_diary(diary)
+
+    def _validate_state(self, state: object) -> str | None:
         """存档 state 的形状校验；返回错误描述（None = 通过）。
         0.4B: (1,16,64,64) / 1.5B: (1,32,64,64)，层数同 24。"""
-        if not state:
+        if state is None or state == {}:
             return None
-        exp = (1, self.model.config.hidden_size // self.model.config.head_dim, 64, 64)
-        if len(state) != self.model.config.num_hidden_layers:
-            return f"层数 {len(state)} != {self.model.config.num_hidden_layers}"
+        if not isinstance(state, dict):
+            return "状态结构异常（非字典）"
+        cfg = self.model.config
+        num_layers = cfg.num_hidden_layers
+        head_dim = cfg.head_dim
+        exp = (1, cfg.hidden_size // head_dim, head_dim, head_dim)
+        if len(state) != num_layers:
+            return f"层数 {len(state)} != {num_layers}"
+        seen_layers: set[int] = set()
         for i, triple in state.items():
+            try:
+                layer_idx = int(i)
+            except (TypeError, ValueError):
+                return f"层索引 {i!r} 非法"
+            if layer_idx < 0 or layer_idx >= num_layers or layer_idx in seen_layers:
+                return f"层索引 {layer_idx} 越界或重复"
+            seen_layers.add(layer_idx)
             if not isinstance(triple, (tuple, list)) or len(triple) != 3:
                 return f"L{i} 状态结构异常"
+            if not all(isinstance(t, torch.Tensor) for t in triple):
+                return f"L{i} 状态元素非张量"
             if tuple(triple[0].shape) != exp:
                 return f"状态形状 {tuple(triple[0].shape)} 与当前底座 {exp} 不匹配"
         return None
 
     def _adopt(self, path: Path) -> MemoPet | None:
         payload = load_persona_file(path)  # weights_only=True：导入存档不可信
+        if not isinstance(payload, dict) or "meta" not in payload:
+            raise ValueError("存档缺少 meta")
         meta = backfill_meta(payload["meta"])
+        validate_id(meta.pet_id, kind="pet_id")
         if meta.base not in ("unknown", self.base_tag):
             # 底座指纹不匹配：这只猫的大脑是别的规格模型训的，挂不上当前底座
             print(f"[memopet] 跳过 {path.name}: 底座不匹配"
@@ -259,17 +307,29 @@ class PetHome:
         if err:
             print(f"[memopet] 跳过 {path.name}: {err}")
             return None
-        pet = MemoPet(meta=meta, cache=None, diary=payload["diary"], parked=state)
-        self.pets[meta.pet_id] = pet
+        diary = self._validate_diary(payload.get("diary"))
+        pet = MemoPet(meta=meta, cache=None, diary=diary, parked=state)
+        with self._lock:
+            self.pets[meta.pet_id] = pet
         return pet
 
     # ---------- 生命周期 ----------
 
-    def _reserve_slot(self) -> None:
-        """猫窝容量检查 + 占位（create/fork/import 共用，三者以前只有 create 检查）。"""
+    def _register(self, pet: MemoPet) -> None:
+        """原子完成猫窝容量检查与占位（create/fork 共用，消除并发越上限的 TOCTOU）。"""
         with self._lock:
             if len(self.pets) >= MAX_PETS:
                 raise ValueError(f"猫窝满了（最多 {MAX_PETS} 只）——先放归几只吧")
+            self.pets[pet.meta.pet_id] = pet
+
+    def _cleanup_failed(self, pet_id: str) -> None:
+        with self._lock:
+            self.pets.pop(pet_id, None)
+            if pet_id in self._loaded:
+                self._loaded.remove(pet_id)
+            self._pinned.pop(pet_id, None)
+        self._path(pet_id).unlink(missing_ok=True)
+        self._birth_path(pet_id).unlink(missing_ok=True)
 
     def create(self, name: str, persona_id: str = "none") -> dict:
         name = name.strip()[:16]
@@ -278,17 +338,17 @@ class PetHome:
         s0_path = self.personas.get(persona_id)
         if persona_id != "none" and s0_path is None:
             raise ValueError(f"unknown persona {persona_id}")
-        meta = PetMeta(pet_id=uuid.uuid4().hex[:10], name=name, born_at=time.time(),
-                       persona_id=persona_id, last_seen=time.time(), base=self.base_tag)
+        now = time.time()
+        meta = PetMeta(pet_id=uuid.uuid4().hex[:10], name=name, born_at=now,
+                       persona_id=persona_id, last_seen=now, base=self.base_tag)
         pet = MemoPet(meta=meta, cache=self._blank_cache(s0_path))
-        self._reserve_slot()
-        with self._lock:
-            self.pets[meta.pet_id] = pet  # 先占位：创世生成需数秒，否则并发领养可越过上限
+        self._register(pet)  # 原子占位：创世生成需数秒，防止并发领养越过上限
         try:
             # 创世预填：把"它是谁"写进状态——这段经历永远在它脑子里。
             # 全程持锁：占位后列表里就能看到这只猫，若此刻被并发 interact 抢到
             # 同一个 cache，创世 prefill 与交互写入会互相踩。
             with self._pinned_lock(pet):
+                self._touch(meta.pet_id)
                 origin = ("带着一段与生俱来的性格（烘焙好的初始状态）" if s0_path is not None
                           else "作为一张白纸")
                 genesis = (
@@ -308,17 +368,31 @@ class PetHome:
                 self._save(pet)
                 self._save_birth(pet)  # 出生大脑（rank-4 压缩，~1.6MB）供"成长档案"对比
         except Exception:
-            with self._lock:
-                self.pets.pop(meta.pet_id, None)  # 创世失败：让出名额
+            self._cleanup_failed(meta.pet_id)  # 创世失败：让出名额并清理残留文件
             raise
         return self.describe(pet)
 
     def _save_birth(self, pet: MemoPet) -> None:
+        pid = pet.meta.pet_id
+        with self._lock:
+            if pid not in self.pets:
+                return
         self._ensure_gpu(pet)
         cur = torch.stack([pet.cache[i]["recurrent_state"][0] for i in range(self.model.config.num_hidden_layers)])
         payload = svd_truncate(cur.float(), 4)
-        payload["meta"] = {"pet_id": pet.meta.pet_id, "persona": pet.meta.persona_id}
-        torch.save(payload, self._birth_path(pet.meta.pet_id))
+        payload["meta"] = {"pet_id": pid, "persona": pet.meta.persona_id}
+        target = self._birth_path(pid)
+        tmp = target.with_suffix(".pt.tmp")
+        try:
+            torch.save(payload, tmp)
+            with self._lock:
+                if pid not in self.pets:
+                    tmp.unlink(missing_ok=True)
+                    return
+                tmp.replace(target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
 
     def _birth_path(self, pet_id: str) -> Path:
         pid = validate_id(pet_id, kind="pet_id")
@@ -332,8 +406,14 @@ class PetHome:
             return {"layers": [], "mean_cos": None, "note": "出生大脑未记录"}
         birth = lowrank_reconstruct(load_persona_file(birth_path))
         with self._pinned_lock(pet):
-            snap = self._snapshot(pet)
-            cur = torch.stack([rec[0].float() for rec, _, _ in snap])
+            if pet.cache is None and pet.parked:
+                num_layers = self.model.config.num_hidden_layers
+                cur = torch.stack([pet.parked[i][0][0].float() for i in range(num_layers)])
+            else:
+                snap = self._snapshot(pet)
+                cur = torch.stack([rec[0].float() for rec, _, _ in snap])
+        if tuple(birth.shape) != tuple(cur.shape):
+            raise ValueError("出生大脑与当前底座形状不匹配")
         layers = []
         for i in range(cur.shape[0]):
             x = cur[i].reshape(cur.shape[1], -1)
@@ -345,48 +425,47 @@ class PetHome:
 
     def fork(self, pet_id: str, new_name: str) -> dict:
         src = self.get(pet_id)
-        self._reserve_slot()
-        meta = PetMeta(
-            pet_id=uuid.uuid4().hex[:10],
-            name=(new_name.strip() or src.meta.name + "的分身")[:16],
-            born_at=time.time(),
-            hunger=src.meta.hunger, mood=src.meta.mood,
-            persona_id=src.meta.persona_id, dreams=src.meta.dreams,
-            last_seen=time.time(), base=src.meta.base,
-        )
-        pet = MemoPet(meta=meta, cache=self._blank_cache(), diary=list(src.diary))
-        with self._pinned_lock(src):  # 快照必须拿源宠物的锁，防止拷到正在交互中的一半状态
+        with self._pinned_lock(src):  # 在源宠物锁内同步读取 meta / diary / 状态快照，保证一致
             src_snap = self._snapshot(src)
+            now = time.time()
+            meta = PetMeta(
+                pet_id=uuid.uuid4().hex[:10],
+                name=(new_name.strip() or src.meta.name + "的分身")[:16],
+                born_at=now,
+                hunger=src.meta.hunger, mood=src.meta.mood,
+                persona_id=src.meta.persona_id, dreams=src.meta.dreams,
+                last_seen=now,
+                base=self.base_tag if src.meta.base == "unknown" else src.meta.base,
+            )
+            diary_copy = [dict(e) for e in src.diary]
+        pet = MemoPet(meta=meta, cache=None, diary=diary_copy)
+        self._register(pet)
         try:
-            self._restore(pet, src_snap)  # 大脑 = 源宠物此刻状态的完整拷贝
+            with self._pinned_lock(pet):
+                self._restore(pet, src_snap)  # 大脑 = 源宠物此刻状态的完整拷贝
+                self._save(pet)
+                self._save_birth(pet)  # 分身的"出生"= 此刻，成长档案从 0 开始
         except Exception:
+            self._cleanup_failed(meta.pet_id)
             raise
-        with self._lock:
-            self.pets[meta.pet_id] = pet
-        self._save(pet)
-        self._save_birth(pet)  # 分身的"出生"= 此刻，成长档案从 0 开始
         return self.describe(pet)
 
     def delete(self, pet_id: str) -> bool:
-        # 先校验 id 再动任何路径：以前 pets.pop 失败也会继续 unlink，
-        # 一条 `..%5C..%5Csecret` 的 DELETE 就能删到存档目录之外。
+        # 先校验 id 再动任何路径；且只删除已注册宠物的文件，绝不误删其他底座跳过的存档。
         pid = validate_id(pet_id, kind="pet_id")
         with self._lock:
             existed = self.pets.pop(pid, None) is not None
+            if not existed:
+                return False
             if pid in self._loaded:
                 self._loaded.remove(pid)
-            self._pinned.discard(pid)
-        try:
-            self._path(pid).unlink(missing_ok=True)
-            self._birth_path(pid).unlink(missing_ok=True)
-            snap_dir = safe_join(self.snapshots_dir, pid)
-            if snap_dir.is_dir():
-                for f in snap_dir.glob("*.pt"):
-                    f.unlink(missing_ok=True)
-                snap_dir.rmdir()
-        except ValueError:
-            pass  # 非法 id：注册表里本来也没有它
-        return existed
+            self._pinned.pop(pid, None)
+        self._path(pid).unlink(missing_ok=True)
+        self._birth_path(pid).unlink(missing_ok=True)
+        snap_dir = safe_join(self.snapshots_dir, pid)
+        if snap_dir.is_dir():
+            shutil.rmtree(snap_dir, ignore_errors=True)
+        return True
 
     def get(self, pet_id: str) -> MemoPet:
         pet = self.pets.get(pet_id)
@@ -399,7 +478,7 @@ class PetHome:
         return {
             "pet_id": m.pet_id,
             "name": m.name,
-            "age_days": int((time.time() - m.born_at) // 86400),
+            "age_days": max(0, int((time.time() - m.born_at) // 86400)),
             "interactions": m.interactions,
             "hunger": round(m.hunger, 2),
             "mood": round(m.mood, 2),
@@ -421,23 +500,44 @@ class PetHome:
         pid = validate_id(pet_id, kind="pet_id")
         return safe_join(self.snapshots_dir, pid)
 
+    def _snapshot_files(self, d: Path) -> list[Path]:
+        if not d.exists():
+            return []
+        return sorted(
+            (f for f in d.glob("*.pt") if f.stem.isdigit()),
+            key=lambda f: int(f.stem),
+        )
+
     def _write_snapshot(self, pet: MemoPet) -> None:
-        d = self._snapshot_dir(pet.meta.pet_id)
+        pid = pet.meta.pet_id
+        with self._lock:
+            if pid not in self.pets:
+                return
+        d = self._snapshot_dir(pid)
         d.mkdir(parents=True, exist_ok=True)
         ts = int(time.time())
-        torch.save(self._payload(pet), d / f"{ts}.pt")
-        files = sorted(d.glob("*.pt"))
+        target = d / f"{ts}.pt"
+        tmp = target.with_suffix(".pt.tmp")
+        try:
+            torch.save(self._payload(pet), tmp)
+            with self._lock:
+                if pid not in self.pets:
+                    tmp.unlink(missing_ok=True)
+                    return
+                tmp.replace(target)
+        except Exception:
+            tmp.unlink(missing_ok=True)
+            raise
+        files = self._snapshot_files(d)
         for f in files[:-MAX_SNAPSHOTS]:
             f.unlink(missing_ok=True)
 
     def snapshots(self, pet_id: str) -> list[dict]:
         self.get(pet_id)
         d = self._snapshot_dir(pet_id)
-        if not d.exists():
-            return []
         return [
             {"ts": int(f.stem), "when": time.strftime("%m-%d %H:%M", time.localtime(int(f.stem)))}
-            for f in sorted(d.glob("*.pt"), reverse=True)
+            for f in reversed(self._snapshot_files(d))
         ]
 
     def restore_snapshot(self, pet_id: str, ts: int) -> dict:
@@ -446,7 +546,11 @@ class PetHome:
         if not path.exists():
             raise KeyError(f"unknown snapshot {ts}")
         payload = load_persona_file(path)
+        if not isinstance(payload, dict) or "meta" not in payload:
+            raise ValueError("snapshot format invalid")
         new_meta = backfill_meta(payload["meta"])
+        new_meta.pet_id = pet.meta.pet_id  # 保持当前宠物 id，防止失配导致无法保存或泄漏 pin
+        diary = self._validate_diary(payload.get("diary"))
         state = payload.get("state") or {}
         # 跨底座/手工放入的快照会在交互中途才炸（copy_ 尺寸不匹配）：
         # 读档时就校验，失败报 400 而不是留下一个坏的内核状态
@@ -454,9 +558,12 @@ class PetHome:
             raise ValueError("snapshot does not match this base model")
         with self._pinned_lock(pet):
             pet.meta = new_meta
-            pet.diary = payload["diary"]
+            pet.diary = diary
             pet.parked = state
             pet.cache = None
+            with self._lock:
+                if pet.meta.pet_id in self._loaded:
+                    self._loaded.remove(pet.meta.pet_id)
             self._save(pet)
         return self.describe(pet)
 
@@ -475,7 +582,7 @@ class PetHome:
                 if cancel is not None and cancel.is_set():
                     return
                 nxt = Engine._sample(None, out.logits[0, -1], 0.8, 0.8, recent, 1.25, 8)
-                if nxt >= len(self.tok.id_to_bytes):
+                if nxt < 0 or nxt >= len(self.tok.id_to_bytes):
                     return  # 词表尾部是 tokenizer 缺口，按停轮处理
                 recent.append(nxt)
                 new_text, stop = apply_stop(text + inc.decode(self.tok.id_to_bytes[nxt]))
@@ -528,8 +635,16 @@ class PetHome:
         最终帧带 {"reply", "degenerated", **describe}。退化时已流出的文本
         由最终帧的替换文案覆盖（状态已回滚）。
         cancel 是协作式取消：客户端断开时由服务层置位，生成循环在下一个
-        token 边界退出（同步生成器不能被别的线程 close()）。"""
+        token 边界退出并回滚半截状态（同步生成器不能被别的线程 close()）。"""
+        if not is_valid_action(action):
+            raise ValueError(f"unknown action {action}")
         pet = self.get(pet_id)
+        if action == "chat":
+            user_text = (text or "").strip()[:200] or "（沉默地看着你）"
+            label = f"主人说：{user_text[:40]}"
+        else:
+            user_text = ACTION_LABELS[action] + "。"
+            label = ACTION_LABELS[action]
         with self._pinned_lock(pet):
             self._ensure_gpu(pet)
             now = time.time()
@@ -537,29 +652,22 @@ class PetHome:
             gap_hours = max(0.0, now - prev_seen) / 3600 if prev_seen else 0.0
             # 时间流逝的代价：不喂自然会饿、心情回归中位。
             # 必须在做梦之前扣：梦的提示词会写身体感受（"睡了 2 天"却还"很饱"
-            # 会让梦的内容前后矛盾）。
+            # 会让梦的内容前后矛盾）。同时先刷新 last_seen，避免 _dream 保存旧时间戳。
             decay_meters(pet.meta, gap_hours)
+            pet.meta.last_seen = now
             # 睡了一觉（间隔超过梦阈值）→ 醒来先做梦，梦写进状态与日记
             dream = None
             if (prev_seen > 0 and pet.meta.interactions >= 1
                     and now - prev_seen >= self.dream_gap_sec):
                 dream = self._dream(pet, gap_hours)
-            pet.meta.last_seen = now
             if dream:
                 yield {"dream": dream}
             snap = self._snapshot(pet)  # 退化护栏：本轮开始前的大脑快照
-            if action == "chat":
-                user_text = (text or "").strip()[:200] or "（沉默地看着你）"
-                label = f"主人说：{user_text[:40]}"
-            elif action in ACTION_LABELS:
-                user_text = ACTION_LABELS[action] + "。"
-                label = ACTION_LABELS[action]
-            else:
-                raise ValueError(f"unknown action {action}")
             parts = []
             if pet.diary:
-                lines = "".join(f"- {e['label']}\n" for e in pet.diary[-REPLAY_EVENTS:])
-                parts.append(f"（最近的相处回忆：\n{lines}）\n")
+                lines = "".join(f"- {e['label']}\n" for e in pet.diary[-REPLAY_EVENTS:] if e.get("label"))
+                if lines:
+                    parts.append(f"（最近的相处回忆：\n{lines}）\n")
             parts.append(meters_hint(pet.meta) + "\n")
             parts.append(user_text)
             prompt = "User: " + "".join(parts) + "\n\nAssistant: "
@@ -574,7 +682,8 @@ class PetHome:
                 reply += delta
                 yield {"delta": delta}
             if cancel is not None and cancel.is_set():
-                return  # 客户端已离开：不写日记、不加互动数（状态保留已生成部分）
+                self._restore(pet, snap)  # 客户端已离开：回滚半截状态，避免未闭合回合污染大脑
+                return
             degenerated = (
                 len(reply) >= DEGEN_MIN_CHARS
                 and _unique_4gram_ratio(reply) < DEGEN_MAX_UQ4
@@ -603,28 +712,39 @@ class PetHome:
         """导入存档（把朋友送的猫接回家）。
 
         存档是不可信输入：torch.load 走 weights_only=True（禁止任意 pickle
-        执行），pet_id 过 ASCII 校验后才拼路径（否则 `../../x` 能写出目录外）。
+        执行），在内存中完成全部结构/底座/形状校验后才原子落盘，且绝不覆盖
+        磁盘上已存在的其他底座存档。
         """
         import io
 
         payload = load_persona_file(io.BytesIO(content))
+        if not isinstance(payload, dict) or "meta" not in payload:
+            raise ValueError("存档缺少 meta")
         meta = backfill_meta(payload["meta"])  # 缺字段即格式不符，抛异常
-        pid = meta.pet_id
         try:
-            pid = validate_id(pid, kind="pet_id")
+            pid = validate_id(meta.pet_id, kind="pet_id")
         except ValueError as e:
-            raise ValueError(f"存档里的 pet_id 非法: {e}")
-        if pid in self.pets:  # 与在住猫撞号：换新 id 入住，不覆盖原猫
-            pid = uuid.uuid4().hex[:10]
-            payload["meta"]["pet_id"] = pid
-        self._reserve_slot()
-        path = self._path(pid)
-        torch.save(payload, path)
+            raise ValueError(f"存档里的 pet_id 非法: {e}") from e
+        if meta.base not in ("unknown", self.base_tag):
+            raise ValueError("存档与当前底座不匹配（底座指纹不符）")
+        state = payload.get("state") or {}
+        err = self._validate_state(state)
+        if err:
+            raise ValueError(f"存档与当前底座不匹配（{err}）")
+        diary = self._validate_diary(payload.get("diary"))
+
+        with self._lock:
+            if len(self.pets) >= MAX_PETS:
+                raise ValueError(f"猫窝满了（最多 {MAX_PETS} 只）——先放归几只吧")
+            # 与在住猫或磁盘上其他底座存档撞号：换新 id 入住，不覆盖原文件
+            while pid in self.pets or self._path(pid).exists():
+                pid = uuid.uuid4().hex[:10]
+            meta.pet_id = pid
+            pet = MemoPet(meta=meta, cache=None, diary=diary, parked=state)
+            self.pets[pid] = pet
         try:
-            pet = self._adopt(path)
-            if pet is None:
-                raise ValueError("存档与当前底座不匹配（底座指纹或状态形状不符）")
-            return self.describe(pet)
+            self._save(pet)
         except Exception:
-            path.unlink(missing_ok=True)  # 坏存档不留孤儿文件（否则每次启动都报一次跳过）
+            self._cleanup_failed(pid)
             raise
+        return self.describe(pet)

@@ -10,13 +10,15 @@ function setStatus(ok, text) {
   if (text) $("status").title = text;
 }
 
+async function readError(res, fallback) {
+  let detail = fallback || res.statusText;
+  try { detail = (await res.json()).detail || detail; } catch {}
+  return typeof detail === "string" ? detail : JSON.stringify(detail);
+}
+
 async function api(path, opts) {
   const res = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
-  if (!res.ok) {
-    let detail = res.statusText;
-    try { detail = (await res.json()).detail || detail; } catch {}
-    throw new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
-  }
+  if (!res.ok) throw new Error(await readError(res, res.statusText));
   return res.json();
 }
 
@@ -167,22 +169,34 @@ function renderPet(p) {
 /* 饿了提醒（浏览器通知；权限在首次互动时请求一次） */
 const hungerNotified = new Set();
 function maybeNotifyHunger(p) {
+  if (p.hunger >= 0.35) {
+    hungerNotified.delete(p.pet_id);
+    return;
+  }
   if (!("Notification" in window) || Notification.permission !== "granted") return;
-  if (p.hunger < 0.35 && !hungerNotified.has(p.pet_id)) {
+  if (!hungerNotified.has(p.pet_id)) {
     hungerNotified.add(p.pet_id);
     new Notification(`MemoPet · ${p.name}`, { body: "它快饿坏了，回来喂喂它吧。" });
   }
 }
 
 async function selectPet(id) {
+  const switched = id !== activeId;
   activeId = id;
   $("growth").classList.add("hidden"); // 成长面板随宠物切换收起
+  if (switched) {
+    const bubble = $("bubble");
+    bubble.classList.add("hidden");
+    bubble.classList.remove("streaming");
+  }
   const pets = await loadSlots();
+  if (activeId !== id) return null;
   const p = pets.find((x) => x.pet_id === id);
   if (p) {
     renderPet(p);
-    await loadDiary();
+    return await loadDiary();
   }
+  return null;
 }
 
 /* ---------- 成长档案（当前大脑 vs 出生大脑的逐层余弦） ---------- */
@@ -190,10 +204,12 @@ async function toggleGrowth() {
   const box = $("growth");
   if (!activeId) return;
   if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
+  const myPet = activeId;
+  const bars = $("growth-bars");
   try {
-    const d = await api(`/api/pets/${activeId}/growth`);
+    const d = await api(`/api/pets/${encodeURIComponent(myPet)}/growth`);
+    if (activeId !== myPet) return;
     box.classList.remove("hidden");
-    const bars = $("growth-bars");
     bars.innerHTML = "";
     if (!d.layers || !d.layers.length) {
       $("growth-summary").textContent = d.note || "出生大脑未记录";
@@ -205,7 +221,7 @@ async function toggleGrowth() {
       const cell = document.createElement("div");
       cell.className = "growth-cell";
       const t = max - min > 1e-6 ? (l.cos - min) / (max - min) : 1;
-      cell.style.height = `${10 + Math.round(t * 34)}px`;
+      cell.style.height = `${10 + Math.round(t * 30)}px`;
       cell.style.background = `rgba(91, 116, 255, ${0.18 + (1 - t) * 0.82})`;
       cell.title = `L${l.i} · cos ${l.cos}`;
       bars.appendChild(cell);
@@ -213,6 +229,9 @@ async function toggleGrowth() {
     $("growth-summary").textContent =
       `平均相似 ${d.mean_cos}（1.0 = 完全没变）· 越低说明这一层被经历改变得越多`;
   } catch (e) {
+    if (activeId !== myPet) return;
+    box.classList.remove("hidden");
+    bars.innerHTML = "";
     $("growth-summary").textContent = `⚠ ${e.message}`;
   }
 }
@@ -220,32 +239,39 @@ $("btn-growth").onclick = toggleGrowth;
 
 /* ---------- 时光倒流：回到最近一次自动存档 ---------- */
 $("btn-timetravel").onclick = async () => {
-  if (!activeId) return;
+  if (!activeId || busy) return;
+  const myPet = activeId;
+  busy = true;
   try {
-    const { snapshots } = await api(`/api/pets/${activeId}/snapshots`);
+    const { snapshots } = await api(`/api/pets/${encodeURIComponent(myPet)}/snapshots`);
     if (!snapshots.length) {
       alert("还没有自动存档——相处满一天后会自动存一份。");
       return;
     }
     const s = snapshots[0];
     if (!confirm(`回到 ${s.when} 的状态？这之后发生的事会被覆盖（日记也会回退）。`)) return;
-    const r = await api(`/api/pets/${activeId}/restore`, {
+    const r = await api(`/api/pets/${encodeURIComponent(myPet)}/restore`, {
       method: "POST",
       body: JSON.stringify({ ts: s.ts }),
     });
-    renderPet(r);
+    if (activeId === myPet) {
+      $("growth").classList.add("hidden");
+      renderPet(r);
+      await loadDiary();
+      const bubble = $("bubble");
+      bubble.classList.remove("hidden");
+      bubble.textContent = `🕰️ 已回到 ${s.when}。`;
+    }
     await loadSlots();
-    await loadDiary();
-    const bubble = $("bubble");
-    bubble.classList.remove("hidden");
-    bubble.textContent = `🕰️ 已回到 ${s.when}。`;
-  } catch (e) { alert(e.message); }
+  } catch (e) { alert(e.message); } finally { busy = false; }
 };
 
 /* ---------- 日记 ---------- */
 async function loadDiary() {
-  if (!activeId) { $("diary-list").innerHTML = ""; return; }
-  const { diary } = await api(`/api/pets/${activeId}/diary`);
+  if (!activeId) { $("diary-list").innerHTML = ""; return []; }
+  const myPet = activeId;
+  const { diary } = await api(`/api/pets/${encodeURIComponent(myPet)}/diary`);
+  if (activeId !== myPet) return [];
   const box = $("diary-list");
   box.innerHTML = "";
   for (const e of [...diary].reverse()) {
@@ -253,13 +279,14 @@ async function loadDiary() {
     row.className = "diary-entry";
     const head = document.createElement("div");
     head.className = "diary-head";
-    head.textContent = `${fmtTime(e.t)} · ${e.label}`;
+    head.textContent = `${fmtTime(e.t)} · ${e.label ?? ""}`;
     const body = document.createElement("div");
     body.className = "diary-reply";
-    body.textContent = e.reply;
+    body.textContent = e.reply ?? "";
     row.append(head, body);
     box.appendChild(row);
   }
+  return diary;
 }
 
 /* ---------- 交互（SSE 流式） ---------- */
@@ -283,13 +310,34 @@ async function interact(action, text = "") {
     bubble.scrollTop = bubble.scrollHeight; // 限高后自动跟到最新一行
   };
   const withDream = (t) => (dreamText ? `🌙 它刚睡醒，梦到了：${dreamText}\n\n${t}` : t);
+  const handleEvent = async (chunk) => {
+    const line = chunk.trim();
+    if (!line.startsWith("data: ")) return;
+    const p = JSON.parse(line.slice(6));
+    if (p.error) throw new Error(p.error);
+    if (p.dream && p.reply === undefined) {
+      dreamText = p.dream;
+      show(`🌙 它刚睡醒，梦到了：${p.dream}\n\n`);
+    }
+    if (p.delta) { acc += p.delta; show(withDream(acc)); }
+    if (p.reply !== undefined) {
+      if (p.dream) dreamText = p.dream;
+      acc = p.reply; // 最终帧（含退化替换文案）以它为准
+      show(withDream(acc));
+      if (activeId === myPet) {
+        renderPet(p);
+        await loadDiary();
+      }
+      await loadSlots();
+    }
+  };
   try {
-    const res = await fetch(`/api/pets/${myPet}/interact/stream`, {
+    const res = await fetch(`/api/pets/${encodeURIComponent(myPet)}/interact/stream`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ action, text }),
     });
-    if (!res.ok) throw new Error((await res.json()).detail || res.statusText);
+    if (!res.ok) throw new Error(await readError(res, res.statusText));
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
     let buf = "";
@@ -297,26 +345,12 @@ async function interact(action, text = "") {
       const { done, value } = await reader.read();
       if (done) break;
       buf += decoder.decode(value, { stream: true });
-      const events = buf.split("\n\n");
+      const events = buf.split(/\r?\n\r?\n/);
       buf = events.pop(); // 末尾可能是不完整事件，留给下一次 read 拼齐
-      for (const chunk of events) {
-        const line = chunk.trim();
-        if (!line.startsWith("data: ")) continue;
-        const p = JSON.parse(line.slice(6));
-        if (p.error) throw new Error(p.error);
-        if (p.dream) { dreamText = p.dream; show(`🌙 它刚睡醒，梦到了：${p.dream}\n\n`); }
-        if (p.delta) { acc += p.delta; show(withDream(acc)); }
-        if (p.reply !== undefined) {
-          acc = p.reply; // 最终帧（含退化替换文案）以它为准
-          show(withDream(acc));
-          if (activeId === myPet) {
-            renderPet(p);
-            await loadDiary();
-          }
-          await loadSlots();
-        }
-      }
+      for (const chunk of events) await handleEvent(chunk);
     }
+    buf += decoder.decode();
+    if (buf.trim()) await handleEvent(buf);
   } catch (e) {
     show(`⚠ ${e.message}`);
   } finally {
@@ -344,57 +378,79 @@ $("btn-create").onclick = async () => {
   const name = $("new-name").value.trim();
   if (!name || busy) return;
   busy = true;
+  const btn = $("btn-create");
+  btn.disabled = true;
   try {
     const p = await api("/api/pets", {
       method: "POST",
       body: JSON.stringify({ name, persona_id: $("new-persona").value }),
     });
     $("new-name").value = "";
-    await loadSlots();
-    await selectPet(p.pet_id);
-    await loadDiary();
-    const bubble = $("bubble");
-    bubble.classList.remove("hidden");
-    const { diary } = await api(`/api/pets/${p.pet_id}/diary`);
-    bubble.textContent = diary.at(-1)?.reply || "喵？";
-  } catch (e) { alert(e.message); } finally { busy = false; }
+    const diary = await selectPet(p.pet_id);
+    if (activeId === p.pet_id) {
+      const bubble = $("bubble");
+      bubble.classList.remove("hidden");
+      bubble.textContent = diary?.at(-1)?.reply || "喵？";
+    }
+  } catch (e) { alert(e.message); } finally {
+    busy = false;
+    btn.disabled = false;
+  }
+};
+$("new-name").onkeydown = (ev) => {
+  if (ev.key === "Enter") { ev.preventDefault(); $("btn-create").click(); }
 };
 
 $("btn-fork").onclick = async () => {
   if (!activeId || busy) return;
   const name = prompt("分身的名字：");
   if (!name) return;
-  const p = await api(`/api/pets/${activeId}/fork`, { method: "POST", body: JSON.stringify({ name }) });
-  await loadSlots();
-  await selectPet(p.pet_id);
+  const myPet = activeId;
+  busy = true;
+  try {
+    const p = await api(`/api/pets/${encodeURIComponent(myPet)}/fork`, {
+      method: "POST",
+      body: JSON.stringify({ name }),
+    });
+    await selectPet(p.pet_id);
+  } catch (e) { alert(e.message); } finally { busy = false; }
 };
 
 $("btn-delete").onclick = async () => {
-  if (!activeId) return;
+  if (!activeId || busy) return;
   if (!confirm("放归这只猫？它的记忆张量将被删除，无法找回。")) return;
-  await api(`/api/pets/${activeId}`, { method: "DELETE" });
-  activeId = null;
-  renderEmptyStage();
-  $("diary-list").innerHTML = "";
-  await loadSlots();
+  const targetId = activeId;
+  busy = true;
+  try {
+    await api(`/api/pets/${encodeURIComponent(targetId)}`, { method: "DELETE" });
+    hungerNotified.delete(targetId);
+    activeId = null;
+    renderEmptyStage();
+    $("diary-list").innerHTML = "";
+    await loadSlots();
+  } catch (e) { alert(e.message); } finally { busy = false; }
 };
 
 /* ---------- 存档导出 / 导入（把猫送给朋友） ---------- */
 $("btn-export").onclick = () => {
-  if (activeId) window.open(`/api/pets/${activeId}/save`, "_blank");
+  if (activeId) window.open(`/api/pets/${encodeURIComponent(activeId)}/save`, "_blank");
 };
-$("btn-import").onclick = () => $("import-file").click();
+$("btn-import").onclick = () => {
+  if (!busy) $("import-file").click();
+};
 $("import-file").onchange = async (ev) => {
   const f = ev.target.files[0];
-  if (!f) return;
+  if (!f || busy) { ev.target.value = ""; return; }
+  busy = true;
   try {
     const res = await fetch("/api/pets/import", { method: "POST", body: await f.arrayBuffer() });
-    if (!res.ok) throw new Error((await res.json()).detail || "导入失败");
+    if (!res.ok) throw new Error(await readError(res, "导入失败"));
     const p = await res.json();
-    ev.target.value = "";
-    await loadSlots();
     await selectPet(p.pet_id);
-  } catch (e) { alert(e.message); ev.target.value = ""; }
+  } catch (e) { alert(e.message); } finally {
+    ev.target.value = "";
+    busy = false;
+  }
 };
 
 /* ---------- 事件绑定 ---------- */
@@ -427,16 +483,27 @@ applyThemeIcon();
 (async () => {
   tickClock();
   setInterval(tickClock, 1000);
+  let ready = false;
   for (let i = 0; i < 60; i++) {
     try {
       const h = await fetch("/health").then((r) => r.json());
-      if (h.ready) { setStatus(true, "服务正常"); break; }
+      if (h.ready) { setStatus(true, "服务正常"); ready = true; break; }
       setStatus(false, "大脑加载中…");
     } catch { setStatus(false, "连接中…"); }
     await new Promise((r) => setTimeout(r, 1000));
   }
-  await loadPersonas();
-  const pets = await loadSlots();
-  if (pets.length) await selectPet(pets[0].pet_id);
-  else renderEmptyStage();
+  if (!ready) {
+    setStatus(false, "服务未就绪，请检查后端日志");
+    renderEmptyStage();
+    return;
+  }
+  try {
+    await loadPersonas();
+    const pets = await loadSlots();
+    if (pets.length) await selectPet(pets[0].pet_id);
+    else renderEmptyStage();
+  } catch (e) {
+    setStatus(false, `初始化失败：${e.message}`);
+    renderEmptyStage();
+  }
 })();
