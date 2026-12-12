@@ -32,6 +32,7 @@ from .rules import (
     AUTO_SNAPSHOT_HOURS,
     DEGEN_MAX_UQ4,
     DEGEN_MIN_CHARS,
+    DIARY_MAX,
     DREAM_OPENERS,
     DREAM_TOKENS,
     MAX_LOADED,
@@ -473,18 +474,55 @@ class PetHome:
             raise KeyError(f"unknown pet {pet_id}")
         return pet
 
+    def system_info(self) -> dict:
+        """当前底座与运行态的真实遥测（底座指纹/结构/GPU常驻数/容量上限）。"""
+        cfg = self.model.config
+        head_dim = cfg.head_dim
+        heads = cfg.hidden_size // head_dim
+        with self._lock:
+            loaded_count = sum(
+                1 for pid in self._loaded
+                if (p := self.pets.get(pid)) is not None and p.cache is not None
+            )
+            pet_count = len(self.pets)
+        return {
+            "base": self.base_tag,
+            "device": str(self.device),
+            "layers": cfg.num_hidden_layers,
+            "heads": heads,
+            "head_dim": head_dim,
+            "hidden_size": cfg.hidden_size,
+            "state_mb": round(self._state_mb(), 2),
+            "loaded_count": loaded_count,
+            "max_loaded": MAX_LOADED,
+            "pet_count": pet_count,
+            "max_pets": MAX_PETS,
+            "dream_gap_hours": round(self.dream_gap_sec / 3600, 3),
+            "diary_max": DIARY_MAX,
+        }
+
     def describe(self, pet: MemoPet) -> dict:
         m = pet.meta
         return {
             "pet_id": m.pet_id,
             "name": m.name,
             "age_days": max(0, int((time.time() - m.born_at) // 86400)),
+            "born_at": m.born_at,
+            "last_seen": m.last_seen,
+            "last_snapshot": m.last_snapshot,
             "interactions": m.interactions,
             "hunger": round(m.hunger, 2),
             "mood": round(m.mood, 2),
             "diary_len": len(pet.diary),
+            "diary_max": DIARY_MAX,
             "persona_id": m.persona_id,
             "dreams": m.dreams,
+            "base": self.base_tag if m.base == "unknown" else m.base,
+            "resident": pet.cache is not None,
+            "device": str(self.device),
+            "dream_gap_hours": round(self.dream_gap_sec / 3600, 3),
+            "snapshots_count": len(self._snapshot_files(self._snapshot_dir(m.pet_id))),
+            "has_birth": self._birth_path(m.pet_id).exists(),
             # 状态内存随底座规格变化（1.5B ≈12.8MB / 0.4B ≈6.4MB）：前端 HUD 用它
             "state_mb": round(self._state_mb(), 2),
         }

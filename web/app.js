@@ -1,20 +1,21 @@
-/* MemoPet — 550A 数字生命终端零依赖前端 */
+/* MemoPet — 零依赖高科神经状态控制台（全部数据来自后端真实状态与实时采样） */
 "use strict";
 
 const $ = (id) => document.getElementById(id);
 let activeId = null;
 let activePet = null;
+let systemInfo = null;
 let busy = false;
 
-const ICON_SUN = `<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><circle cx="10" cy="10" r="3.5"/><line x1="10" y1="2.2" x2="10" y2="4.2"/><line x1="10" y1="15.8" x2="10" y2="17.8"/><line x1="2.2" y1="10" x2="4.2" y2="10"/><line x1="15.8" y1="10" x2="17.8" y2="10"/><line x1="4.5" y1="4.5" x2="5.9" y2="5.9"/><line x1="14.1" y1="14.1" x2="15.5" y2="15.5"/><line x1="15.5" y1="4.5" x2="14.1" y2="5.9"/><line x1="5.9" y1="14.1" x2="4.5" y2="15.5"/></svg>`;
-const ICON_MOON = `<svg viewBox="0 0 20 20" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M15.8 12.6A6.4 6.4 0 0 1 7.4 4.2a6.6 6.6 0 1 0 8.4 8.4z"/></svg>`;
+const GAUGE_C = 2 * Math.PI * 35; // 219.911
+
+const ICON_SUN = `<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="10" cy="10" r="3.5"/><line x1="10" y1="2.2" x2="10" y2="4.2"/><line x1="10" y1="15.8" x2="10" y2="17.8"/><line x1="2.2" y1="10" x2="4.2" y2="10"/><line x1="15.8" y1="10" x2="17.8" y2="10"/><line x1="4.5" y1="4.5" x2="5.9" y2="5.9"/><line x1="14.1" y1="14.1" x2="15.5" y2="15.5"/><line x1="15.5" y1="4.5" x2="14.1" y2="5.9"/><line x1="5.9" y1="14.1" x2="4.5" y2="15.5"/></svg>`;
+const ICON_MOON = `<svg viewBox="0 0 20 20" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M15.8 12.6A6.4 6.4 0 0 1 7.4 4.2a6.6 6.6 0 1 0 8.4 8.4z"/></svg>`;
 
 function setStatus(ok, text) {
   $("status").className = ok ? "dot-on" : "dot-off";
-  const st = $("status-text");
-  if (st) st.textContent = ok ? "ONLINE" : "SYNC";
-  const wrap = $("status-wrap");
-  if (text && wrap) wrap.title = text;
+  $("status-text").textContent = ok ? "READY" : "LOADING";
+  if (text) $("status-wrap").title = text;
 }
 
 async function readError(res, fallback) {
@@ -31,355 +32,418 @@ async function api(path, opts) {
 
 function fmtTime(t) {
   const d = new Date(t * 1000);
-  return `${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")} ${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}`;
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
-/* ---------- 猫窝列表（01 // LIFE UNITS） ---------- */
+function fmtDur(sec) {
+  const s = Math.max(0, Math.floor(sec));
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (d > 0) return `${d}d ${h}h`;
+  if (h > 0) return `${h}h ${m}m`;
+  return `${m}m`;
+}
+
+/* ---------- 顶部真实系统遥测 ---------- */
+function renderSystem(sys) {
+  if (!sys) return;
+  systemInfo = sys;
+  $("sys-base").textContent = sys.base || "unknown";
+  $("sys-device").textContent = String(sys.device || "cpu").toUpperCase();
+  $("sys-lru").textContent = `${sys.loaded_count} / ${sys.max_loaded}`;
+  $("sys-den").textContent = `${sys.pet_count} / ${sys.max_pets}`;
+  $("sys-shape").textContent = `${sys.layers}L × ${sys.heads}H × ${sys.head_dim}² · ${sys.state_mb} MB`;
+  $("slot-count").textContent = `${sys.pet_count} / ${sys.max_pets}`;
+}
+
+/* ---------- 左侧单元列表 ---------- */
 async function loadSlots() {
-  const { pets } = await api("/api/pets");
+  const data = await api("/api/pets");
+  const pets = data.pets || [];
+  if (data.system) renderSystem(data.system);
+  else $("slot-count").textContent = `${pets.length} / 30`;
+
   const list = $("slot-list");
   list.innerHTML = "";
-  const count = $("slot-count");
-  if (count) count.textContent = String(pets.length).padStart(2, "0");
-
   for (const p of pets) {
     const item = document.createElement("div");
     item.className = "slot" + (p.pet_id === activeId ? " active" : "");
 
     const top = document.createElement("div");
     top.className = "slot-top";
-    const dot = document.createElement("span");
-    dot.className = "slot-dot";
     const name = document.createElement("div");
     name.className = "slot-name";
     name.textContent = p.name;
     name.title = p.name;
-    top.append(dot, name);
+    const resTag = document.createElement("span");
+    const isGpu = Boolean(p.resident);
+    resTag.className = "res-tag " + (isGpu ? "gpu" : "cpu");
+    resTag.textContent = isGpu ? String(p.device || "GPU").toUpperCase() : "CPU";
+    top.append(name, resTag);
 
     const meta = document.createElement("div");
     meta.className = "slot-meta";
+    meta.innerHTML = "";
     const left = document.createElement("span");
-    left.textContent = `D${p.age_days} · ${p.interactions} OPS`;
+    left.textContent = `AGE ${p.age_days}D · ${p.interactions} OPS`;
     const right = document.createElement("span");
-    if (p.hunger < 0.35) {
-      right.className = "slot-hunger-warn";
-      right.textContent = "LOW FUEL";
-    } else {
-      right.textContent = `${Math.round(p.mood * 100)}%`;
-    }
+    right.textContent = `饱${Math.round(p.hunger * 100)} · 心${Math.round(p.mood * 100)}`;
     meta.append(left, right);
 
-    item.append(top, meta);
+    const bars = document.createElement("div");
+    bars.className = "slot-bars";
+    const hTrack = document.createElement("div");
+    hTrack.className = "mini-track";
+    const hFill = document.createElement("div");
+    hFill.className = "mini-fill" + (p.hunger < 0.35 ? " warn" : " ok");
+    hFill.style.width = `${Math.round(p.hunger * 100)}%`;
+    hTrack.appendChild(hFill);
+
+    const mTrack = document.createElement("div");
+    mTrack.className = "mini-track";
+    const mFill = document.createElement("div");
+    mFill.className = "mini-fill" + (p.mood < 0.35 ? " warn" : "");
+    mFill.style.width = `${Math.round(p.mood * 100)}%`;
+    mTrack.appendChild(mFill);
+    bars.append(hTrack, mTrack);
+
+    item.append(top, meta, bars);
     item.onclick = () => selectPet(p.pet_id);
     list.appendChild(item);
   }
   if (!pets.length) {
     const tip = document.createElement("div");
-    tip.className = "muted tip";
-    tip.textContent = "暂无生命单元，起个名字领养一只吧。";
+    tip.className = "tip";
+    tip.textContent = "还没有宠物，在下方输入名字领养一只吧";
     list.appendChild(tip);
   }
   return pets;
 }
 
-/* ---------- 手绘数字生命小猫（多态表情 + 550A 神经项圈核心 + 柔和微动效） ---------- */
+/* ---------- 卡通元气小橘猫（粗墨线赛璐璐卡通风，全新原创造型） ---------- */
 function resolveCatState(p, talking = false) {
   if (!p) return "offline";
   if (talking) return "talking";
   if (p.mood > 0.7) return "happy";
   if (p.mood < 0.35) return "sad";
-  if (p.hunger < 0.3) return "hungry";
+  if (p.hunger < 0.35) return "hungry";
   return "normal";
 }
 
-function catSvg(state = "normal") {
+function cartoonCatSvg(state = "normal") {
+  const INK = "#182235";
+
   if (state === "offline") {
-    return `<svg viewBox="0 0 200 184" width="172" height="158" aria-hidden="true">
-      <g class="cat-float" opacity="0.52" fill="none" stroke="currentColor" stroke-width="1.6" stroke-dasharray="4 3">
-        <path d="M132 142 C164 138 176 112 162 92" stroke-linecap="round"/>
-        <path d="M64 114 Q56 146 74 157 Q100 163 126 157 Q144 146 136 114 Q124 98 100 98 Q76 98 64 114 Z"/>
-        <path d="M58 54 L48 22 L80 38 Q100 32 120 38 L152 22 L142 54 Q152 72 144 90 Q134 108 100 108 Q66 108 56 90 Q48 72 58 54 Z"/>
-        <circle cx="80" cy="74" r="5"/>
-        <circle cx="120" cy="74" r="5"/>
-        <circle cx="100" cy="114" r="5" stroke-dasharray="none"/>
+    return `<svg viewBox="0 0 220 206" width="206" height="192" aria-hidden="true">
+      <g class="toon-body" fill="none" stroke="currentColor" stroke-width="2.2" stroke-dasharray="5 4" opacity="0.45">
+        <path d="M148 152 C180 148 194 120 182 96" stroke-linecap="round"/>
+        <path d="M70 124 C60 156 76 178 110 178 C144 178 160 156 150 124 C138 108 82 108 70 124 Z"/>
+        <path d="M58 68 L48 24 L84 44 Q110 36 136 44 L172 24 L162 68 C174 88 166 116 110 118 C54 116 46 88 58 68 Z"/>
+        <circle cx="86" cy="84" r="7"/>
+        <circle cx="134" cy="84" r="7"/>
       </g>
     </svg>`;
   }
 
-  const ledColor = {
-    happy: "#f2bc57",
-    sad: "#7eb0e0",
-    hungry: "#eba94a",
-    talking: "#8ef4ff",
-    normal: "#74dbe6",
-  }[state] || "#74dbe6";
-
   const sadEars = state === "sad";
-  const earL = sadEars
-    ? `<g class="cat-ear-l">
-         <path d="M62 56 Q34 38 40 24 Q58 24 78 40 Z" fill="url(#gingerGrad)" stroke="#4c382c" stroke-width="1.4" stroke-linejoin="round"/>
-         <path d="M60 51 Q44 39 46 30 Q57 30 70 42 Z" fill="#f3beb6" opacity="0.82"/>
+  const ears = sadEars
+    ? `<g stroke="${INK}" stroke-width="3.2" stroke-linejoin="round">
+         <path d="M62 66 Q30 48 36 30 Q56 28 84 48 Z" fill="#ffb85c"/>
+         <path d="M61 60 Q43 49 46 39 Q58 38 74 50 Z" fill="#ff9e9d" stroke="none"/>
+         <path d="M158 66 Q190 48 184 30 Q164 28 136 48 Z" fill="#ffb85c"/>
+         <path d="M159 60 Q177 49 174 39 Q162 38 146 50 Z" fill="#ff9e9d" stroke="none"/>
        </g>`
-    : `<g class="cat-ear-l">
-         <path d="M56 58 Q44 24 52 17 Q66 20 82 40 Z" fill="url(#gingerGrad)" stroke="#4c382c" stroke-width="1.4" stroke-linejoin="round"/>
-         <path d="M59 52 Q52 31 56 26 Q65 28 75 42 Z" fill="#f3beb6" opacity="0.85"/>
-         <path d="M60 47 q4 -4 8 -2" stroke="#f8f0e4" stroke-width="2" fill="none" stroke-linecap="round"/>
+    : `<g stroke="${INK}" stroke-width="3.2" stroke-linejoin="round">
+         <path d="M58 68 Q44 26 56 18 Q74 20 90 46 Z" fill="#ffb85c"/>
+         <path d="M62 60 Q54 34 60 28 Q71 30 82 48 Z" fill="#ff9e9d" stroke="none"/>
+         <path d="M162 68 Q176 26 164 18 Q146 20 130 46 Z" fill="#ffb85c"/>
+         <path d="M158 60 Q166 34 160 28 Q149 30 138 48 Z" fill="#ff9e9d" stroke="none"/>
        </g>`;
 
-  const earR = sadEars
-    ? `<g class="cat-ear-r">
-         <path d="M138 56 Q166 38 160 24 Q142 24 122 40 Z" fill="url(#slateGrad)" stroke="#23303a" stroke-width="1.4" stroke-linejoin="round"/>
-         <path d="M140 51 Q156 39 154 30 Q143 30 130 42 Z" fill="#e9b7b4" opacity="0.72"/>
-       </g>`
-    : `<g class="cat-ear-r">
-         <path d="M144 58 Q156 24 148 17 Q134 20 118 40 Z" fill="url(#slateGrad)" stroke="#23303a" stroke-width="1.4" stroke-linejoin="round"/>
-         <path d="M141 52 Q148 31 144 26 Q135 28 125 42 Z" fill="#e9b7b4" opacity="0.75"/>
-         <path d="M140 47 q-4 -4 -8 -2" stroke="#f8f0e4" stroke-width="2" fill="none" stroke-linecap="round"/>
-       </g>`;
-
-  const roundEye = (cx, extraBig = false) => {
-    const rx = extraBig ? 9.2 : 8.2;
-    const ry = extraBig ? 10.6 : 9.4;
+  const toonEye = (cx, big = false) => {
+    const rx = big ? 12 : 10.5;
+    const ry = big ? 13.5 : 12;
     return `
-      <ellipse cx="${cx}" cy="75" rx="${rx}" ry="${ry}" fill="url(#eyeGrad)"/>
-      <ellipse cx="${cx}" cy="76.5" rx="${rx * 0.48}" ry="${ry * 0.56}" fill="#14222c"/>
-      <ellipse cx="${cx}" cy="81" rx="${rx * 0.58}" ry="${ry * 0.24}" fill="#8eeef8" opacity="0.45"/>
-      <circle cx="${cx - 3.2}" cy="70.8" r="${extraBig ? 3.2 : 2.7}" fill="#ffffff"/>
-      <circle cx="${cx + 3.2}" cy="79.2" r="1.4" fill="#ffffff" opacity="0.9"/>
-      <path d="M${cx - rx - 1.5} 69.5 Q${cx} ${64 - (extraBig ? 1 : 0)} ${cx + rx + 1.5} 69.5" stroke="#22303a" stroke-width="2.1" fill="none" stroke-linecap="round"/>`;
+      <ellipse cx="${cx}" cy="86" rx="${rx}" ry="${ry}" fill="${INK}"/>
+      <ellipse cx="${cx}" cy="${86 + ry * 0.34}" rx="${rx * 0.68}" ry="${ry * 0.42}" fill="#35c49f"/>
+      <ellipse cx="${cx}" cy="${86 + ry * 0.48}" rx="${rx * 0.45}" ry="${ry * 0.22}" fill="#9ef7dd"/>
+      <circle cx="${cx - 3.8}" cy="${86 - ry * 0.32}" r="${big ? 4.4 : 3.8}" fill="#ffffff"/>
+      <circle cx="${cx + 4}" cy="${86 + ry * 0.22}" r="2" fill="#ffffff"/>`;
   };
 
   let eyes = "";
   if (state === "happy") {
     eyes = `
-      <path d="M69 77 Q79 65 89 77" stroke="#22303a" stroke-width="3.2" fill="none" stroke-linecap="round"/>
-      <path d="M111 77 Q121 65 131 77" stroke="#22303a" stroke-width="3.2" fill="none" stroke-linecap="round"/>
-      <path d="M66 75 l-3 -2 M134 75 l3 -2" stroke="#22303a" stroke-width="1.6" stroke-linecap="round"/>`;
+      <path d="M72 88 Q86 73 100 88" fill="none" stroke="${INK}" stroke-width="4" stroke-linecap="round"/>
+      <path d="M120 88 Q134 73 148 88" fill="none" stroke="${INK}" stroke-width="4" stroke-linecap="round"/>`;
   } else if (state === "sad") {
     eyes = `
-      <g class="cat-blink">
-        ${roundEye(79, false)}
-        ${roundEye(121, false)}
-      </g>
-      <path d="M70 63 Q78 60 86 64" stroke="#364652" stroke-width="1.8" fill="none" stroke-linecap="round"/>
-      <path d="M130 63 Q122 60 114 64" stroke="#364652" stroke-width="1.8" fill="none" stroke-linecap="round"/>
-      <path d="M129 83 Q133 89 129 93 Q125 89 129 83 Z" fill="#9de8ff" opacity="0.88"/>`;
+      <g class="toon-blink">${toonEye(86, false)}${toonEye(134, false)}</g>
+      <path d="M74 71 Q86 67 96 73" fill="none" stroke="${INK}" stroke-width="2.8" stroke-linecap="round"/>
+      <path d="M146 71 Q134 67 124 73" fill="none" stroke="${INK}" stroke-width="2.8" stroke-linecap="round"/>
+      <path d="M145 96 Q151 105 145 111 Q139 105 145 96 Z" fill="#5ce1ff" stroke="${INK}" stroke-width="2"/>`;
   } else if (state === "hungry") {
     eyes = `
-      <g class="cat-blink">
-        ${roundEye(79, true)}
-        ${roundEye(121, true)}
-      </g>
-      <path d="M71 61 Q79 58 87 62" stroke="#5c4738" stroke-width="1.6" fill="none" stroke-linecap="round"/>
-      <path d="M129 61 Q121 58 113 62" stroke="#5c4738" stroke-width="1.6" fill="none" stroke-linecap="round"/>`;
+      <g class="toon-blink">${toonEye(86, true)}${toonEye(134, true)}</g>
+      <path d="M75 69 Q86 65 97 70" fill="none" stroke="${INK}" stroke-width="2.6" stroke-linecap="round"/>
+      <path d="M145 69 Q134 65 123 70" fill="none" stroke="${INK}" stroke-width="2.6" stroke-linecap="round"/>`;
   } else {
-    eyes = `<g class="cat-blink">${roundEye(79, false)}${roundEye(121, false)}</g>`;
+    eyes = `<g class="toon-blink">${toonEye(86, false)}${toonEye(134, false)}</g>`;
   }
 
   let mouth = "";
   if (state === "happy") {
     mouth = `
-      <path d="M92 90 Q100 99 108 90 Z" fill="#3a2c2b"/>
-      <ellipse cx="100" cy="94.8" rx="4.2" ry="2.4" fill="#f3989e"/>
-      <path d="M90 89.5 Q95 94 100 89.5 Q105 94 110 89.5" stroke="#2b3842" stroke-width="1.8" fill="none" stroke-linecap="round"/>`;
+      <path d="M100 102 Q110 116 120 102 Z" fill="#ff7383" stroke="${INK}" stroke-width="2.6" stroke-linejoin="round"/>
+      <path d="M97 101 Q103.5 107 110 101 Q116.5 107 123 101" fill="none" stroke="${INK}" stroke-width="2.8" stroke-linecap="round"/>`;
   } else if (state === "talking") {
     mouth = `
-      <g class="cat-mouth-talk">
-        <ellipse cx="100" cy="93.5" rx="4.8" ry="3.8" fill="#3a2c2b"/>
-        <ellipse cx="100" cy="95.2" rx="3.1" ry="1.6" fill="#f3989e"/>
+      <g class="toon-talk">
+        <ellipse cx="110" cy="107" rx="7" ry="6.2" fill="#ff7383" stroke="${INK}" stroke-width="2.8"/>
+        <ellipse cx="110" cy="110" rx="4.2" ry="2.2" fill="#ffb0b8"/>
       </g>`;
   } else if (state === "sad") {
-    mouth = `<path d="M94 94.5 Q100 90 106 94.5" stroke="#2b3842" stroke-width="2" fill="none" stroke-linecap="round"/>`;
+    mouth = `<path d="M102 109 Q110 102 118 109" fill="none" stroke="${INK}" stroke-width="2.8" stroke-linecap="round"/>`;
   } else if (state === "hungry") {
-    mouth = `<path d="M93 93 Q96.5 90.5 100 93 Q103.5 95.5 107 93" stroke="#2b3842" stroke-width="1.9" fill="none" stroke-linecap="round"/>`;
+    mouth = `<path d="M101 106 Q105.5 102 110 106 Q114.5 110 119 106" fill="none" stroke="${INK}" stroke-width="2.8" stroke-linecap="round"/>`;
   } else {
-    mouth = `<path d="M91.5 90.5 Q95.8 95.5 100 90.8 Q104.2 95.5 108.5 90.5" stroke="#2b3842" stroke-width="1.9" fill="none" stroke-linecap="round"/>`;
+    mouth = `<path d="M99 103 Q104.5 110 110 103 Q115.5 110 121 103" fill="none" stroke="${INK}" stroke-width="2.8" stroke-linecap="round"/>`;
   }
 
-  const extras = state === "happy"
-    ? `<g class="cat-sparkle" fill="#f2bc57">
-         <path d="M38 42 l2 5 l5 2 l-5 2 l-2 5 l-2-5 l-5-2 l5-2 z"/>
-         <path d="M164 36 l1.5 3.8 l3.8 1.5 l-3.8 1.5 l-1.5 3.8 l-1.5-3.8 l-3.8-1.5 l3.8-1.5 z" fill="#74dbe6"/>
+  // 开心/说话时举起一只小爪子打招呼，常态乖乖放好
+  const paws = (state === "happy" || state === "talking")
+    ? `<g stroke="${INK}" stroke-width="3" stroke-linejoin="round">
+         <ellipse cx="90" cy="173" rx="13" ry="9" fill="#fff4e0"/>
+         <path d="M134 138 Q154 128 158 144 Q160 156 144 156 Q133 156 132 146 Z" fill="#fff4e0"/>
+         <ellipse cx="148" cy="145" rx="4" ry="3.2" fill="#ff9e9d" stroke="none"/>
+         <circle cx="143" cy="139" r="2" fill="#ff9e9d" stroke="none"/>
+         <circle cx="149" cy="138" r="2" fill="#ff9e9d" stroke="none"/>
+         <circle cx="154" cy="141" r="2" fill="#ff9e9d" stroke="none"/>
        </g>`
-    : state === "talking"
-    ? `<g class="cat-sparkle" stroke="#74dbe6" stroke-width="1.5" fill="none" stroke-linecap="round" opacity="0.85">
-         <path d="M156 64 q5 4 0 8"/>
-         <path d="M162 60 q8 8 0 16"/>
-       </g>`
-    : "";
+    : `<g stroke="${INK}" stroke-width="3" stroke-linejoin="round">
+         <ellipse cx="92" cy="173" rx="13" ry="8.8" fill="#fff4e0"/>
+         <ellipse cx="128" cy="173" rx="13" ry="8.8" fill="#fff4e0"/>
+         <line x1="89" y1="175" x2="89" y2="181" stroke-linecap="round" stroke-width="2.2"/>
+         <line x1="95" y1="175" x2="95" y2="181" stroke-linecap="round" stroke-width="2.2"/>
+         <line x1="125" y1="175" x2="125" y2="181" stroke-linecap="round" stroke-width="2.2"/>
+         <line x1="131" y1="175" x2="131" y2="181" stroke-linecap="round" stroke-width="2.2"/>
+       </g>`;
 
-  return `<svg class="cat-mood-${state}" viewBox="0 0 200 184" width="172" height="158" aria-hidden="true">
-    <defs>
-      <radialGradient id="furGrad" cx="46%" cy="34%" r="68%">
-        <stop offset="0%" stop-color="#fcf7ef"/>
-        <stop offset="68%" stop-color="#f2e6d5"/>
-        <stop offset="100%" stop-color="#dfd0bc"/>
-      </radialGradient>
-      <linearGradient id="gingerGrad" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="#e7ad7b"/>
-        <stop offset="100%" stop-color="#c9804f"/>
-      </linearGradient>
-      <linearGradient id="slateGrad" x1="0" y1="0" x2="1" y2="1">
-        <stop offset="0%" stop-color="#607585"/>
-        <stop offset="100%" stop-color="#3c4e5b"/>
-      </linearGradient>
-      <linearGradient id="eyeGrad" x1="0" y1="0" x2="0" y2="1">
-        <stop offset="0%" stop-color="#192d3a"/>
-        <stop offset="55%" stop-color="#2c6f82"/>
-        <stop offset="100%" stop-color="#67cfd9"/>
-      </linearGradient>
-      <radialGradient id="coreGlow" cx="50%" cy="50%" r="50%">
-        <stop offset="0%" stop-color="#ffffff"/>
-        <stop offset="45%" stop-color="${ledColor}"/>
-        <stop offset="100%" stop-color="${ledColor}" stop-opacity="0"/>
-      </radialGradient>
-    </defs>
+  // 卡通情绪特效（星星/音符/声波/小鱼气泡）
+  let fx = "";
+  if (state === "happy") {
+    fx = `<g class="toon-fx">
+            <path d="M32 54 l3.2 8 l8 3.2 l-8 3.2 l-3.2 8 l-3.2-8 l-8-3.2 l8-3.2 z" fill="#ffd95a" stroke="${INK}" stroke-width="2"/>
+            <path d="M184 42 l2.2 5.5 l5.5 2.2 l-5.5 2.2 l-2.2 5.5 l-2.2-5.5 l-5.5-2.2 l5.5-2.2 z" fill="#38e8ff" stroke="${INK}" stroke-width="1.8"/>
+          </g>`;
+  } else if (state === "talking") {
+    fx = `<g class="toon-fx" fill="none" stroke="#38e8ff" stroke-width="2.8" stroke-linecap="round">
+            <path d="M178 72 q8 8 0 16"/>
+            <path d="M187 65 q12 15 0 30"/>
+          </g>`;
+  } else if (state === "hungry") {
+    fx = `<g class="toon-fx">
+            <circle cx="172" cy="58" r="3.5" fill="#fff4e0" stroke="${INK}" stroke-width="2"/>
+            <ellipse cx="186" cy="40" rx="19" ry="13" fill="#fff4e0" stroke="${INK}" stroke-width="2.4"/>
+            <path d="M177 40 c4-4.5 10-4.5 14 0 c-4 4.5-10 4.5-14 0 z M191 40 l5-4 v8 z" fill="#ff8f40" stroke="${INK}" stroke-width="1.6" stroke-linejoin="round"/>
+          </g>`;
+  } else if (state === "sad") {
+    fx = `<g class="toon-fx" stroke="#5ce1ff" stroke-width="2.6" stroke-linecap="round">
+            <line x1="34" y1="36" x2="34" y2="52"/>
+            <line x1="42" y1="32" x2="42" y2="50"/>
+            <line x1="50" y1="38" x2="50" y2="54"/>
+          </g>`;
+  }
 
-    ${extras}
-
-    <g class="cat-float">
-      <!-- 摇摆的尾巴 -->
-      <g class="cat-tail">
-        <path d="M132 142 C164 144 184 122 175 96 C171 84 160 82 156 90"
-              fill="none" stroke="url(#gingerGrad)" stroke-width="12.5" stroke-linecap="round"/>
-        <path d="M167 86 C161 83 157 86 156 90"
-              fill="none" stroke="#fcf7ef" stroke-width="10.5" stroke-linecap="round"/>
+  return `<svg class="toon-${state}" viewBox="0 0 220 206" width="206" height="192" aria-hidden="true">
+    ${fx}
+    <g class="toon-body">
+      <!-- 卡通大条纹尾巴 -->
+      <g class="toon-tail">
+        <path d="M144 156 C178 158 198 134 189 106 C184 91 170 90 168 101"
+              fill="none" stroke="${INK}" stroke-width="21" stroke-linecap="round"/>
+        <path d="M144 156 C178 158 198 134 189 106 C184 91 170 90 168 101"
+              fill="none" stroke="#ffb85c" stroke-width="14.5" stroke-linecap="round"/>
+        <!-- 尾巴橘色虎斑 -->
+        <path d="M178 140 l7 6 M186 121 l8 2 M182 103 l8 -3"
+              stroke="#e67e2d" stroke-width="4.2" stroke-linecap="round"/>
+        <!-- 奶白尾尖 -->
+        <path d="M178 95 C172 92 168 96 168 101"
+              fill="none" stroke="#fff4e0" stroke-width="13.5" stroke-linecap="round"/>
       </g>
 
-      <!-- 圆润坐姿身体 -->
-      <path d="M65 112 Q55 144 72 158 Q100 165 128 158 Q145 144 135 112 Q123 99 100 99 Q77 99 65 112 Z"
-            fill="url(#furGrad)" stroke="#b9a996" stroke-width="1.2"/>
-      <!-- 身体右侧淡淡三花斑 -->
-      <path d="M120 116 Q137 124 134 144 Q126 146 119 134 Q115 124 120 116 Z"
-            fill="url(#slateGrad)" opacity="0.32"/>
-      <!-- 胸前绒毛 -->
-      <ellipse cx="100" cy="128" rx="18" ry="14" fill="#fffaf3" opacity="0.88"/>
+      <!-- 圆滚滚卡通身体 -->
+      <path d="M68 124 C56 156 72 178 110 178 C148 178 164 156 152 124 C142 108 78 108 68 124 Z"
+            fill="#ffb85c" stroke="${INK}" stroke-width="3.2" stroke-linejoin="round"/>
+      <!-- 赛璐璐腹部阴影 -->
+      <path d="M74 164 Q110 178 146 164 Q138 176 110 176 Q82 176 74 164 Z" fill="#e89438"/>
+      <!-- 奶白肚皮 -->
+      <ellipse cx="110" cy="148" rx="26" ry="22" fill="#fff4e0"/>
 
-      <!-- 乖巧收拢的前爪 -->
-      <g fill="#fcf7ef" stroke="#c0b09c" stroke-width="1.2">
-        <ellipse cx="85" cy="154" rx="11" ry="7.2"/>
-        <ellipse cx="115" cy="154" rx="11" ry="7.2"/>
-      </g>
-      <g stroke="#c0b09c" stroke-width="1.1" stroke-linecap="round">
-        <line x1="82" y1="156" x2="82" y2="160"/>
-        <line x1="87" y1="156" x2="87" y2="160"/>
-        <line x1="113" y1="156" x2="113" y2="160"/>
-        <line x1="118" y1="156" x2="118" y2="160"/>
-      </g>
+      <!-- 红色卡通小围巾 + 金色铃铛 -->
+      <path d="M76 118 Q110 132 144 118 L147 129 Q110 144 73 129 Z"
+            fill="#ff5e6c" stroke="${INK}" stroke-width="3" stroke-linejoin="round"/>
+      <path d="M84 128 L76 146 L94 142 L98 131 Z"
+            fill="#ff5e6c" stroke="${INK}" stroke-width="2.8" stroke-linejoin="round"/>
+      <circle cx="110" cy="136" r="8.5" fill="#ffd95a" stroke="${INK}" stroke-width="2.8"/>
+      <circle cx="107.5" cy="133.5" r="2.2" fill="#fff8d6"/>
+      <line x1="104" y1="138" x2="116" y2="138" stroke="${INK}" stroke-width="2.2" stroke-linecap="round"/>
 
-      <!-- 550A 数字生命项圈 + 神经核心灯 -->
-      <path d="M72 104 Q100 116 128 104 L129 111 Q100 123 71 111 Z"
-            fill="#22343f" stroke="#4c6b78" stroke-width="1"/>
-      <circle cx="100" cy="115" r="10.5" fill="url(#coreGlow)" class="cat-led" opacity="0.65"/>
-      <circle cx="100" cy="115" r="5.6" fill="#17262f" stroke="#7899a6" stroke-width="1.2"/>
-      <circle cx="100" cy="115" r="3.2" fill="${ledColor}" class="cat-led"/>
+      <!-- 爪子 -->
+      ${paws}
 
-      <!-- 双耳 -->
-      ${earL}
-      ${earR}
+      <!-- 卡通大耳朵 -->
+      ${ears}
 
-      <!-- 软萌猫头 + 蓬松腮毛 -->
-      <path d="M56 72 C52 50 72 37 100 37 C128 37 148 50 144 72 C148 79 146 86 140 89 C134 103 119 109 100 109 C81 109 66 103 60 89 C54 86 52 79 56 72 Z"
-            fill="url(#furGrad)" stroke="#b9a996" stroke-width="1.2"/>
+      <!-- 元气大圆脸（带两边炸毛小撮） -->
+      <path d="M56 80 C52 54 76 40 110 40 C144 40 168 54 164 80 L172 86 L163 93 C160 113 139 124 110 124 C81 124 60 113 57 93 L48 86 Z"
+            fill="#ffb85c" stroke="${INK}" stroke-width="3.2" stroke-linejoin="round"/>
 
-      <!-- 额头柔和橘斑 + 呆毛 -->
-      <path d="M62 54 Q76 38 96 40 Q82 52 64 62 Z" fill="url(#gingerGrad)" opacity="0.88"/>
-      <path d="M138 54 Q125 39 108 41 Q122 50 137 60 Z" fill="url(#slateGrad)" opacity="0.82"/>
-      <path d="M98 37 Q103 25 112 28 Q104 31 103 38" fill="none" stroke="#c9804f" stroke-width="2.4" stroke-linecap="round"/>
+      <!-- 赛璐璐脸颊高光 + 奶白小嘴套 -->
+      <ellipse cx="110" cy="105" rx="28" ry="16" fill="#fff4e0"/>
+      <!-- 额头橘猫三道虎斑 -->
+      <path d="M110 42 L110 56" stroke="#e67e2d" stroke-width="5.2" stroke-linecap="round"/>
+      <path d="M97 44 L99 54" stroke="#e67e2d" stroke-width="4.4" stroke-linecap="round"/>
+      <path d="M123 44 L121 54" stroke="#e67e2d" stroke-width="4.4" stroke-linecap="round"/>
+      <!-- 头顶翘起的呆毛 -->
+      <path d="M108 40 Q114 25 126 30 Q116 34 114 41" fill="none" stroke="${INK}" stroke-width="3" stroke-linecap="round"/>
+      <!-- 脸颊两侧虎斑 -->
+      <path d="M58 84 L68 85 M58 92 L67 91 M162 84 L152 85 M162 92 L153 91"
+            stroke="#e67e2d" stroke-width="3.6" stroke-linecap="round"/>
 
-      <!-- 脸颊红晕 -->
-      <ellipse cx="67" cy="86" rx="8" ry="4.2" fill="#f3a6ad" opacity="0.52"/>
-      <ellipse cx="133" cy="86" rx="8" ry="4.2" fill="#f3a6ad" opacity="0.52"/>
+      <!-- 粉红卡通腮红 -->
+      <ellipse cx="73" cy="99" rx="9" ry="5" fill="#ff8f9c" opacity="0.65"/>
+      <ellipse cx="147" cy="99" rx="9" ry="5" fill="#ff8f9c" opacity="0.65"/>
 
-      <!-- 眼睛 -->
+      <!-- 大眼睛 -->
       ${eyes}
 
-      <!-- 小鼻子与嘴巴 -->
-      <path d="M97.4 84.5 Q100 83.6 102.6 84.5 L100 87.6 Z" fill="#e69498"/>
+      <!-- 粉红小鼻子 + 嘴巴 -->
+      <path d="M106 96.5 Q110 94.5 114 96.5 L110 101.2 Z" fill="#ff7383" stroke="${INK}" stroke-width="2" stroke-linejoin="round"/>
       ${mouth}
 
-      <!-- 精致胡须 -->
-      <g stroke="#7c8b94" stroke-width="1.35" stroke-linecap="round" opacity="0.8">
-        <path d="M56 80 Q44 78 36 75"/>
-        <path d="M55 85 Q43 85 35 86"/>
-        <path d="M57 90 Q46 92 39 95"/>
-        <path d="M144 80 Q156 78 164 75"/>
-        <path d="M145 85 Q157 85 165 86"/>
-        <path d="M143 90 Q154 92 161 95"/>
+      <!-- 卡通胡须 -->
+      <g stroke="${INK}" stroke-width="2.4" stroke-linecap="round">
+        <line x1="56" y1="90" x2="36" y2="86"/>
+        <line x1="56" y1="98" x2="35" y2="100"/>
+        <line x1="164" y1="90" x2="184" y2="86"/>
+        <line x1="164" y1="98" x2="185" y2="100"/>
       </g>
     </g>
   </svg>`;
 }
 
 function renderCat(state) {
-  $("pet-emoji").innerHTML = catSvg(state);
-  const hab = $("habitat");
-  hab.classList.remove("mood-happy", "mood-sad");
-  if (state === "happy") hab.classList.add("mood-happy");
-  else if (state === "sad") hab.classList.add("mood-sad");
+  $("pet-emoji").innerHTML = cartoonCatSvg(state);
 }
 
-function setBar(elId, valId, ratio) {
-  const pct = Math.max(0, Math.min(100, Math.round(ratio * 100)));
-  const el = $(elId);
-  el.style.width = `${pct}%`;
-  el.classList.remove("low", "critical");
-  if (ratio < 0.2) el.classList.add("critical");
-  else if (ratio < 0.35) el.classList.add("low");
-  const v = $(valId);
-  if (v) v.textContent = `${pct}%`;
+/* ---------- 真实环形仪表与实时倒计时 ---------- */
+function setGauge(arcId, valId, ratio) {
+  const r = Math.max(0, Math.min(1, Number(ratio) || 0));
+  const pct = Math.round(r * 100);
+  const arc = $(arcId);
+  arc.style.strokeDashoffset = String(GAUGE_C * (1 - r));
+  arc.classList.remove("ok", "low", "critical");
+  if (r >= 0.7) arc.classList.add("ok");
+  else if (r < 0.2) arc.classList.add("critical");
+  else if (r < 0.35) arc.classList.add("low");
+  $(valId).textContent = `${pct}%`;
+}
+
+function updateLiveTimers() {
+  const now = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  $("pet-clock").textContent = `${pad(now.getHours())}:${pad(now.getMinutes())}:${pad(now.getSeconds())}`;
+
+  if (!activePet) return;
+  const nowSec = Date.now() / 1000;
+  if (activePet.born_at) {
+    const lived = Math.max(0, Math.floor(nowSec - activePet.born_at));
+    const d = Math.floor(lived / 86400);
+    const h = Math.floor((lived % 86400) / 3600);
+    const m = Math.floor((lived % 3600) / 60);
+    const s = lived % 60;
+    $("live-age").textContent = `${d}D ${pad(h)}:${pad(m)}:${pad(s)}`;
+  } else {
+    $("live-age").textContent = `${activePet.age_days}D`;
+  }
+
+  const dreamEl = $("live-dream");
+  dreamEl.classList.remove("amber", "accent");
+  const gapH = activePet.dream_gap_hours ?? systemInfo?.dream_gap_hours ?? 6;
+  if (activePet.interactions < 1) {
+    dreamEl.textContent = `需先互动 1 次 · 阈值 ${gapH}H`;
+  } else if (activePet.last_seen) {
+    const idleSec = Math.max(0, nowSec - activePet.last_seen);
+    if (idleSec >= gapH * 3600) {
+      dreamEl.textContent = `DREAM READY · 闲置 ${fmtDur(idleSec)}`;
+      dreamEl.classList.add("amber");
+    } else {
+      dreamEl.textContent = `IDLE ${fmtDur(idleSec)} / ${gapH}H`;
+    }
+  } else {
+    dreamEl.textContent = `THRESHOLD ${gapH}H`;
+  }
 }
 
 function renderEmptyStage() {
   activePet = null;
   renderCat("offline");
   $("pet-name").textContent = "NO UNIT";
-  $("pet-meta").textContent = "AWAITING NEURAL INITIALIZATION · 起个名字领养一只吧";
-  $("bar-hunger").style.width = "0%";
-  $("bar-mood").style.width = "0%";
-  $("bar-hunger").classList.remove("low", "critical");
-  $("bar-mood").classList.remove("low", "critical");
-  if ($("val-hunger")) $("val-hunger").textContent = "--";
-  if ($("val-mood")) $("val-mood").textContent = "--";
+  $("pet-id-tag").textContent = "ID —";
+  $("hud-persona").textContent = "STANDBY";
+  const resEl = $("pet-residency");
+  resEl.textContent = "OFFLINE";
+  resEl.className = "chip";
+  $("live-age").textContent = "—";
+  $("live-dream").textContent = "—";
+  $("stream-metrics").textContent = "IDLE";
+  $("hud-mem").textContent = systemInfo ? `${systemInfo.state_mb} MB` : "—";
+  setGauge("arc-hunger", "val-hunger", 0);
+  setGauge("arc-mood", "val-mood", 0);
+  $("val-hunger").textContent = "--";
+  $("val-mood").textContent = "--";
+  $("stat-ops").textContent = "0";
+  $("stat-dreams").textContent = "0";
+  $("stat-snaps").textContent = "0";
+  $("stat-age").textContent = "0D";
+  $("diary-count").textContent = `0 / ${systemInfo?.diary_max || 500}`;
+  $("growth-mean").textContent = "—";
+  $("growth-bars").innerHTML = `<div class="growth-empty">未选择宠物</div>`;
+  $("growth-summary").textContent = "逐层余弦（当前 vs 出生大脑）";
   $("bubble").classList.add("hidden");
   $("bubble").classList.remove("streaming", "has-dream");
-  $("growth").classList.add("hidden");
-  $("hud-day").textContent = "D0";
-  $("hud-persona").textContent = "STANDBY";
-  if ($("hud-state-tag")) $("hud-state-tag").textContent = "OFFLINE";
-  if ($("diary-count")) $("diary-count").textContent = "00";
-}
-
-/* ---------- HUD 时钟 ---------- */
-function tickClock() {
-  const d = new Date();
-  const pad = (n) => String(n).padStart(2, "0");
-  $("hud-clock").textContent = `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 
 function renderPet(p, talking = false) {
   activePet = p;
-  const state = resolveCatState(p, talking);
-  renderCat(state);
+  renderCat(resolveCatState(p, talking));
   $("pet-name").textContent = p.name;
-  const dreams = p.dreams ? ` · DREAMS ${p.dreams}` : "";
-  $("pet-meta").textContent = `AGE ${p.age_days}D · OPS ${p.interactions}${dreams}`;
-  setBar("bar-hunger", "val-hunger", p.hunger);
-  setBar("bar-mood", "val-mood", p.mood);
-  $("hud-day").textContent = `D${p.age_days}`;
-  $("hud-persona").textContent = p.persona_id === "none" ? "BLANK SLATE" : p.persona_id.toUpperCase();
-  if ($("hud-state-tag")) {
-    const tagMap = {
-      talking: "SYNTHESIZING",
-      happy: "ELEVATED",
-      sad: "LOW MOOD",
-      hungry: "HUNGER ALERT",
-      normal: "NEURAL SYNC",
-    };
-    $("hud-state-tag").textContent = tagMap[state] || "NEURAL SYNC";
+  $("pet-id-tag").textContent = `ID ${p.pet_id}`;
+  $("hud-persona").textContent = p.persona_id === "none" ? "BLANK SLATE" : p.persona_id;
+
+  const resEl = $("pet-residency");
+  if (p.resident) {
+    resEl.textContent = `${String(p.device || "GPU").toUpperCase()} RESIDENT`;
+    resEl.className = "chip ok";
+  } else {
+    resEl.textContent = "CPU PARKED";
+    resEl.className = "chip";
   }
-  // 状态内存随底座规格变化（1.5B ≈12.8MB / 0.4B ≈6.4MB）：用后端算出的值
-  if (p.state_mb) $("hud-mem").textContent = `${p.state_mb} MB`;
+
+  const layersTag = systemInfo?.layers ? ` · ${systemInfo.layers}L` : "";
+  if (p.state_mb) $("hud-mem").textContent = `${p.state_mb} MB${layersTag}`;
+
+  setGauge("arc-hunger", "val-hunger", p.hunger);
+  setGauge("arc-mood", "val-mood", p.mood);
+  $("stat-ops").textContent = String(p.interactions);
+  $("stat-dreams").textContent = String(p.dreams ?? 0);
+  $("stat-snaps").textContent = String(p.snapshots_count ?? 0);
+  $("stat-age").textContent = `${p.age_days}D`;
+
+  updateLiveTimers();
   maybeNotifyHunger(p);
 }
 
@@ -400,62 +464,76 @@ function maybeNotifyHunger(p) {
 async function selectPet(id) {
   const switched = id !== activeId;
   activeId = id;
-  $("growth").classList.add("hidden"); // 成长面板随宠物切换收起
   if (switched) {
     const bubble = $("bubble");
     bubble.classList.add("hidden");
     bubble.classList.remove("streaming", "has-dream");
+    $("stream-metrics").textContent = "IDLE";
+    $("stream-metrics").className = "hud-v";
   }
   const pets = await loadSlots();
   if (activeId !== id) return null;
   const p = pets.find((x) => x.pet_id === id);
   if (p) {
     renderPet(p);
-    return await loadDiary();
+    const [diary] = await Promise.all([loadDiary(), loadGrowth(id)]);
+    return diary;
   }
   return null;
 }
 
-/* ---------- 成长档案（当前大脑 vs 出生大脑的逐层余弦） ---------- */
-async function toggleGrowth() {
-  const box = $("growth");
-  if (!activeId) return;
-  if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
-  const myPet = activeId;
+/* ---------- 真实 24 层大脑漂移余弦谱（始终实时加载） ---------- */
+async function loadGrowth(petId = activeId) {
   const bars = $("growth-bars");
+  if (!petId) {
+    $("growth-mean").textContent = "—";
+    bars.innerHTML = `<div class="growth-empty">未选择宠物</div>`;
+    return;
+  }
   try {
-    const d = await api(`/api/pets/${encodeURIComponent(myPet)}/growth`);
-    if (activeId !== myPet) return;
-    box.classList.remove("hidden");
+    const d = await api(`/api/pets/${encodeURIComponent(petId)}/growth`);
+    if (activeId !== petId) return;
     bars.innerHTML = "";
     if (!d.layers || !d.layers.length) {
-      $("growth-summary").textContent = d.note || "出生大脑未记录";
+      $("growth-mean").textContent = "N/A";
+      bars.innerHTML = `<div class="growth-empty">${d.note || "出生大脑未记录"}</div>`;
+      $("growth-summary").textContent = "领养/分身后的新猫会记录出生大脑";
       return;
     }
     const min = Math.min(...d.layers.map((l) => l.cos));
     const max = Math.max(...d.layers.map((l) => l.cos));
+    const peak = d.layers.reduce((a, b) => (b.cos < a.cos ? b : a), d.layers[0]);
     for (const l of d.layers) {
       const cell = document.createElement("div");
       cell.className = "growth-cell";
       const t = max - min > 1e-6 ? (l.cos - min) / (max - min) : 1;
-      cell.style.height = `${10 + Math.round(t * 30)}px`;
-      // 变化越大的层（t 越低）呈 550A 琥珀高亮，稳定层呈冷青色
+      cell.style.height = `${10 + Math.round(t * 38)}px`;
+      // 漂移越大的层（余弦越低）以琥珀色高亮，稳定层呈科技青色
       cell.style.background = t < 0.35
-        ? `rgba(235, 169, 74, ${0.55 + (1 - t) * 0.45})`
-        : `rgba(116, 219, 230, ${0.28 + t * 0.6})`;
-      cell.title = `L${l.i} · cos ${l.cos}`;
+        ? `rgba(255, 184, 77, ${0.58 + (1 - t) * 0.42})`
+        : `rgba(56, 232, 255, ${0.28 + t * 0.62})`;
+      cell.title = `L${String(l.i).padStart(2, "0")} · cos ${l.cos}`;
       bars.appendChild(cell);
     }
-    $("growth-summary").textContent =
-      `MEAN COS ${d.mean_cos}（1.0 = 未变化）`;
+    $("growth-mean").textContent = `MEAN ${Number(d.mean_cos).toFixed(4)}`;
+    $("growth-max-layer").textContent = `L${String(d.layers.length - 1).padStart(2, "0")}`;
+    $("growth-summary").textContent = max - min > 1e-6
+      ? `最大漂移 L${String(peak.i).padStart(2, "0")} (${Number(peak.cos).toFixed(4)})`
+      : "与出生大脑一致（漂移 0）";
   } catch (e) {
-    if (activeId !== myPet) return;
-    box.classList.remove("hidden");
-    bars.innerHTML = "";
-    $("growth-summary").textContent = `⚠ ${e.message}`;
+    if (activeId !== petId) return;
+    $("growth-mean").textContent = "ERR";
+    bars.innerHTML = `<div class="growth-empty">⚠ ${e.message}</div>`;
   }
 }
-$("btn-growth").onclick = toggleGrowth;
+
+$("btn-growth").onclick = async () => {
+  if (!activeId) return;
+  const card = $("growth");
+  card.classList.add("pulse");
+  await loadGrowth(activeId);
+  setTimeout(() => card.classList.remove("pulse"), 500);
+};
 
 /* ---------- 时光倒流：回到最近一次自动存档 ---------- */
 $("btn-timetravel").onclick = async () => {
@@ -475,9 +553,8 @@ $("btn-timetravel").onclick = async () => {
       body: JSON.stringify({ ts: s.ts }),
     });
     if (activeId === myPet) {
-      $("growth").classList.add("hidden");
       renderPet(r);
-      await loadDiary();
+      await Promise.all([loadDiary(), loadGrowth(myPet)]);
       const bubble = $("bubble");
       bubble.classList.remove("hidden", "has-dream");
       bubble.textContent = `已回滚至 ${s.when} 的状态快照。`;
@@ -486,11 +563,12 @@ $("btn-timetravel").onclick = async () => {
   } catch (e) { alert(e.message); } finally { busy = false; }
 };
 
-/* ---------- 日记（02 // MEMORY LOG） ---------- */
+/* ---------- 记忆日志 ---------- */
 async function loadDiary() {
+  const maxD = activePet?.diary_max || systemInfo?.diary_max || 500;
   if (!activeId) {
     $("diary-list").innerHTML = "";
-    if ($("diary-count")) $("diary-count").textContent = "00";
+    $("diary-count").textContent = `0 / ${maxD}`;
     return [];
   }
   const myPet = activeId;
@@ -498,7 +576,8 @@ async function loadDiary() {
   if (activeId !== myPet) return [];
   const box = $("diary-list");
   box.innerHTML = "";
-  if ($("diary-count")) $("diary-count").textContent = String(diary.length).padStart(2, "0");
+  const totalLen = activePet?.diary_len ?? diary.length;
+  $("diary-count").textContent = `${totalLen} / ${maxD}`;
 
   for (const e of [...diary].reverse()) {
     const row = document.createElement("div");
@@ -522,11 +601,9 @@ async function loadDiary() {
   return diary;
 }
 
-/* ---------- 交互（SSE 流式） ---------- */
+/* ---------- 交互（SSE 流式 + 真实前端延迟/速率采样） ---------- */
 function setStreamingVisual(on) {
   $("habitat").classList.toggle("is-streaming", on);
-  const wave = $("neural-wave");
-  if (wave) wave.classList.toggle("active", on);
   if (activePet) renderPet(activePet, on);
 }
 
@@ -534,21 +611,28 @@ async function interact(action, text = "") {
   if (!activeId || busy) return;
   busy = true;
   if ("Notification" in window && Notification.permission === "default") {
-    Notification.requestPermission(); // 首次互动时请求一次通知权限
+    Notification.requestPermission();
   }
   document.querySelectorAll("#actions button, #chat-row button").forEach((b) => (b.disabled = true));
-  const myPet = activeId; // 生成期间可能切换宠物：回应只属于发起它的猫
+  const myPet = activeId;
   const bubble = $("bubble");
   bubble.classList.remove("hidden", "has-dream");
-  bubble.classList.add("streaming"); // 流式光标 ▌
+  bubble.classList.add("streaming");
   bubble.textContent = "…";
   setStreamingVisual(true);
+
+  const metricsEl = $("stream-metrics");
+  const t0 = performance.now();
+  let ttft = null;
+  let charCount = 0;
+  metricsEl.textContent = "PREFILLING…";
+  metricsEl.className = "hud-v accent";
+
   let dreamText = null, acc = "";
-  // 生成期间切走了宠物就不再写舞台（只刷新列表），避免 A 猫的话出现在 B 猫的气泡里
   const show = (t) => {
     if (activeId !== myPet) return;
     bubble.textContent = t;
-    bubble.scrollTop = bubble.scrollHeight; // 限高后自动跟到最新一行
+    bubble.scrollTop = bubble.scrollHeight;
   };
   const withDream = (t) => (dreamText ? `🌙 醒前梦境：${dreamText}\n\n${t}` : t);
   const handleEvent = async (chunk) => {
@@ -561,17 +645,33 @@ async function interact(action, text = "") {
       if (activeId === myPet) bubble.classList.add("has-dream");
       show(`🌙 醒前梦境：${p.dream}\n\n`);
     }
-    if (p.delta) { acc += p.delta; show(withDream(acc)); }
+    if (p.delta) {
+      const nowMs = performance.now();
+      if (ttft === null) ttft = Math.round(nowMs - t0);
+      charCount += p.delta.length;
+      const genSec = Math.max(0.05, (nowMs - t0 - ttft) / 1000);
+      if (activeId === myPet) {
+        metricsEl.textContent = `TTFT ${ttft}ms · ${(charCount / genSec).toFixed(1)} ch/s`;
+      }
+      acc += p.delta;
+      show(withDream(acc));
+    }
     if (p.reply !== undefined) {
       if (p.dream) {
         dreamText = p.dream;
         if (activeId === myPet) bubble.classList.add("has-dream");
       }
-      acc = p.reply; // 最终帧（含退化替换文案）以它为准
+      acc = p.reply;
       show(withDream(acc));
+      const totalSec = ((performance.now() - t0) / 1000).toFixed(2);
       if (activeId === myPet) {
+        const rate = ttft !== null
+          ? `${(charCount / Math.max(0.05, (performance.now() - t0 - ttft) / 1000)).toFixed(1)} ch/s`
+          : `${acc.length} ch`;
+        metricsEl.textContent = `${ttft !== null ? `TTFT ${ttft}ms · ` : ""}${rate} · ${totalSec}s`;
+        metricsEl.className = "hud-v";
         renderPet(p, false);
-        await loadDiary();
+        await Promise.all([loadDiary(), loadGrowth(myPet)]);
       }
       await loadSlots();
     }
@@ -591,13 +691,17 @@ async function interact(action, text = "") {
       if (done) break;
       buf += decoder.decode(value, { stream: true });
       const events = buf.split(/\r?\n\r?\n/);
-      buf = events.pop(); // 末尾可能是不完整事件，留给下一次 read 拼齐
+      buf = events.pop();
       for (const chunk of events) await handleEvent(chunk);
     }
     buf += decoder.decode();
     if (buf.trim()) await handleEvent(buf);
   } catch (e) {
     show(`⚠ ${e.message}`);
+    if (activeId === myPet) {
+      metricsEl.textContent = "ERROR";
+      metricsEl.className = "hud-v amber";
+    }
   } finally {
     busy = false;
     bubble.classList.remove("streaming");
@@ -612,7 +716,6 @@ async function loadPersonas() {
   const sel = $("new-persona");
   sel.innerHTML = "";
   for (const p of personas) {
-    // 人格 id 来自磁盘目录名：用 DOM API 而不是拼 HTML 字符串
     const opt = document.createElement("option");
     opt.value = p.id;
     opt.textContent = p.id === "none" ? "白纸（冷启动）" : `S0 · ${p.name}`;
@@ -677,7 +780,7 @@ $("btn-delete").onclick = async () => {
   } catch (e) { alert(e.message); } finally { busy = false; }
 };
 
-/* ---------- 存档导出 / 导入（把猫送给朋友） ---------- */
+/* ---------- 存档导出 / 导入 ---------- */
 $("btn-export").onclick = () => {
   if (activeId) window.open(`/api/pets/${encodeURIComponent(activeId)}/save`, "_blank");
 };
@@ -699,13 +802,13 @@ $("import-file").onchange = async (ev) => {
   }
 };
 
-/* ---------- 舞台轻触互动与事件绑定 ---------- */
+/* ---------- 点击小猫 Q 弹互动 & 动作绑定 ---------- */
 $("pet-emoji").onclick = () => {
   if (!activePet) return;
   const el = $("pet-emoji");
-  el.classList.remove("purr-pop");
+  el.classList.remove("bounce-pop");
   void el.offsetWidth;
-  el.classList.add("purr-pop");
+  el.classList.add("bounce-pop");
 };
 
 for (const btn of document.querySelectorAll("#actions button")) {
@@ -735,14 +838,14 @@ applyThemeIcon();
 
 /* ---------- 启动 ---------- */
 (async () => {
-  tickClock();
-  setInterval(tickClock, 1000);
+  updateLiveTimers();
+  setInterval(updateLiveTimers, 1000);
   let ready = false;
   for (let i = 0; i < 60; i++) {
     try {
       const h = await fetch("/health").then((r) => r.json());
       if (h.ready) { setStatus(true, "服务正常"); ready = true; break; }
-      setStatus(false, "大脑加载中…");
+      setStatus(false, "模型加载中…");
     } catch { setStatus(false, "连接中…"); }
     await new Promise((r) => setTimeout(r, 1000));
   }

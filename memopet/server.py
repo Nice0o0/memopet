@@ -65,7 +65,8 @@ def create_app(model_dir: str, vocab: str, pets_dir: str,
 
     @app.get("/api/pets")
     def list_pets():
-        return {"pets": _home().list()}
+        home = _home()
+        return {"pets": home.list(), "system": home.system_info()}
 
     @app.get("/api/personas")
     def list_personas():

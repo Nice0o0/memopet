@@ -399,3 +399,29 @@ def test_snapshots_numeric_order_and_restore_preserves_pet_id(pet_env):
     assert pet.meta.pet_id == "p1"
     assert "p1" not in home._loaded
     assert (home.pets_dir / "p1.pt").exists()
+
+
+def test_system_info_and_describe_expose_real_telemetry(pet_env):
+    pet_mod, home, _ = pet_env
+    pet_gpu = _make_pet(pet_mod, home, pid="gpu1", name="在显存", on_gpu=True, interactions=5)
+    pet_cpu = _make_pet(pet_mod, home, pid="cpu1", name="在内存", on_gpu=False, interactions=1)
+
+    sys_info = home.system_info()
+    assert sys_info["base"] == "rwkv7-0.4b-world-hf"
+    assert sys_info["device"] == "cpu"
+    assert sys_info["layers"] == 2
+    assert sys_info["heads"] == 16
+    assert sys_info["head_dim"] == 64
+    assert sys_info["loaded_count"] == 1
+    assert sys_info["pet_count"] == 2
+    assert sys_info["dream_gap_hours"] == 6.0
+
+    d_gpu = home.describe(pet_gpu)
+    d_cpu = home.describe(pet_cpu)
+    assert d_gpu["resident"] is True
+    assert d_cpu["resident"] is False
+    assert d_gpu["born_at"] == pet_gpu.meta.born_at
+    assert d_gpu["last_seen"] == pet_gpu.meta.last_seen
+    assert d_gpu["snapshots_count"] == 0
+    assert d_gpu["diary_max"] == 500
+
